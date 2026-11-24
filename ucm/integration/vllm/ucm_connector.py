@@ -3846,9 +3846,6 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         # PD-decode 等待兜底：记录每个请求首次进入等待的时间，超时后放弃等待、
         # 回退到 decode 本地 prefill，避免对端始终不写 KV 时请求无限 defer。
         self._pd_wait_since: dict[str, float] = {}
-        self.pd_wait_timeout_s = float(
-            self.launch_config.get("pd_wait_timeout_s", 30.0)
-        )
         vllm_cpu_affinity = os.getenv("VLLM_CPU_AFFINITY")
         if enable_ucm_patch is None or vllm_cpu_affinity is None:
             logger.warning(
@@ -3888,6 +3885,9 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         ucm_config = Config(vllm_config.kv_transfer_config)
         self.engine_id = vllm_config.kv_transfer_config.engine_id.rsplit("_dp", 1)[0]
         self.launch_config = ucm_config.get_config()
+        self.pd_wait_timeout_s = float(
+            self.launch_config.get("pd_wait_timeout_s", 30.0)
+        )
         _apply_cuda_indexer_io_config(
             self.launch_config,
             kv_cache_config,
