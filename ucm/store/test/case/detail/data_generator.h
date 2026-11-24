@@ -76,9 +76,7 @@ public:
 
         const size_t rounded = RoundUp(bytes, kIoAlignment);
         this->data_ = AlignedAlloc(kIoAlignment, rounded);
-        if (this->data_ == nullptr) {
-            throw std::bad_alloc();
-        }
+        if (this->data_ == nullptr) { throw std::bad_alloc(); }
     }
     void GenerateRandom()
     {
