@@ -15,6 +15,16 @@ AUDITWHEEL_ELF_TREE_MARKER = "DEBUG:auditwheel.wheel_abi:full_elftree:\n"
 SONAME_PATTERN = r"lib[a-zA-Z0-9_.+-]+\.so(?:\.[0-9]+)*"
 
 
+def required_runtime_libraries(backend: str, closure: Mapping[str, Any]) -> list[str]:
+    """Ascend runtimes can implement the Wheel's direct vendor ABI with different internal DSOs."""
+    field = (
+        "external_library_roots"
+        if backend.startswith("cann-")
+        else "external_libraries"
+    )
+    return closure[field]
+
+
 def validate_external_soname(soname: str) -> None:
     if re.fullmatch(SONAME_PATTERN, soname) is None or soname == "libmetrics.so":
         raise ValueError(f"invalid external runtime SONAME: {soname!r}")

@@ -152,7 +152,11 @@ keeps its probed CANN version and links to the shared Wheel ID.
 
 The native PR gate and the release pipeline install the same audited Wheel in
 each distinct selected Ascend image member. They check its SHA-256, glibc,
-dependencies and native loading. After index publication, pip's installation
+dependencies and native loading. Each target must resolve the wheel's direct
+CANN libraries. The target Toolkit supplies their transitive dependencies,
+which can differ between Toolkit versions. A missing dependency reported by
+`ldd` still fails unless the Wheel audit identifies it as host-provided.
+After index publication, pip's installation
 report must match the planned filename and hash in each member. A fork uses
 its owner-prefixed distributions on TestPyPI.
 

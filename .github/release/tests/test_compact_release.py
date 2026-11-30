@@ -239,6 +239,7 @@ def _wheel_result_task(cpu_arch: str) -> dict[str, str]:
     return {
         "id": f"cuda130-cp312-{cpu_arch}",
         "dist_name": "uc-manager-cuda-cu130",
+        "backend": "cuda",
         "host_libraries": [],
         "wheel_version": "0.7.60rc1",
         "python_abi": "cp312",

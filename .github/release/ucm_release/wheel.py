@@ -301,6 +301,9 @@ def record_wheel_result(
             auditwheel_report_path,
         )
     )
+    result["required_runtime_libraries"] = wheel_audit.required_runtime_libraries(
+        task["backend"], result
+    )
     return result
 
 

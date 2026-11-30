@@ -1424,6 +1424,7 @@ jobs:
             -e EXPECTED_META_VERSION="${UCM_VERSION}" \
             -e EXPECTED_META_DISTRIBUTION="${meta_distribution}" \
             -e EXPECTED_BACKEND_DISTRIBUTION="${BACKEND_DISTRIBUTION}" \
+            -e REQUIRED_RUNTIME_LIBRARIES="$(jq -ce '.required_runtime_libraries | select(type == "array" and length > 0)' input/wheel/wheel-result.json)" \
             -e EXPECTED_EXTERNAL_LIBRARIES="${external_libraries}" \
             -e DEFERRED_EXTERNAL_LIBRARIES="${deferred_external_libraries}" \
             -v "${PWD}/.github/release/validate_wheel_runtime.py:/tmp/validate_wheel_runtime.py:ro" \

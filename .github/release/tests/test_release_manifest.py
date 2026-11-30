@@ -185,6 +185,7 @@ def _write_artifact_inputs(
                 "glibc_versions": ["GLIBC_2.2.5", "GLIBC_2.17"],
                 "glibc_floor": "GLIBC_2.17",
                 "external_library_roots": ["libcudart.so.12"],
+                "required_runtime_libraries": ["libcudart.so.12", "libdriver.so"],
                 "external_libraries": ["libcudart.so.12", "libdriver.so"],
                 "deferred_external_libraries": ["libdriver.so"],
                 "repair": {

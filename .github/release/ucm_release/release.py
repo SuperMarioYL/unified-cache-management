@@ -297,6 +297,9 @@ def build_release_state(
             raise ValueError(f"Wheel result {task_id!r} digest does not match its file")
         task = tasks[task_id]
         expected = {
+            "required_runtime_libraries": wheel_audit.required_runtime_libraries(
+                task["backend"], result
+            ),
             "distribution": task["dist_name"],
             "version": task["wheel_version"],
             "python_abi": task["python_abi"],
