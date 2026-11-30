@@ -1,0 +1,16 @@
+product	tag	runtime	variant	soc	abi	architectures
+sglang	v0.5.20-cann9.0.0-910b	cann-9.0.0	a2	ascend910b1	cp311	amd64,arm64
+sglang	v0.5.20-cann9.0.0-a3	cann-9.0.0	a3	ascend910_9391	cp311	amd64,arm64
+sglang	v0.5.22-cann9.1.0-a3	cann-9.1.0	a3	ascend910_9391	cp312	amd64,arm64
+vllm-ascend	v0.27.1rc1	cann-9.1.0	a2	ascend910b1	cp312	amd64,arm64
+vllm-ascend	v0.27.1rc1-a3	cann-9.1.0	a3	ascend910_9391	cp312	amd64,arm64
+vllm-ascend	v0.27.1rc1-a3-openeuler	cann-9.1.0	a3	ascend910_9391	cp312	amd64,arm64
+vllm-ascend	v0.27.1rc1-a5	cann-9.1.0	a5	ascend950dt_9582	cp312	amd64,arm64
+vllm-ascend	v0.27.1rc1-a5-openeuler	cann-9.1.0	a5	ascend950dt_9582	cp312	amd64,arm64
+vllm-ascend	v0.27.1rc1-openeuler	cann-9.1.0	a2	ascend910b1	cp312	amd64,arm64
+vllm-ascend	v0.30.0	cann-9.2.1	a2	ascend910b1	cp312	amd64,arm64
+vllm-ascend	v0.30.0-a3	cann-9.2.1	a3	ascend910_9391	cp312	amd64,arm64
+vllm-ascend	v0.30.0-a3-openeuler	cann-9.2.1	a3	ascend910_9391	cp312	amd64,arm64
+vllm-ascend	v0.30.0-a5	cann-9.2.1	a5	ascend950dt_9582	cp312	amd64,arm64
+vllm-ascend	v0.30.0-a5-openeuler	cann-9.2.1	a5	ascend950dt_9582	cp312	amd64,arm64
+vllm-ascend	v0.30.0-openeuler	cann-9.2.1	a2	ascend910b1	cp312	amd64,arm64

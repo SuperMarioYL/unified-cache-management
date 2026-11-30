@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -23,7 +24,9 @@ def _run_install(
         json.dumps(
             {
                 "distribution": distribution,
+                "sha256": hashlib.sha256(wheel.read_bytes()).hexdigest(),
                 "version": "0.2.0",
+                "required_runtime_libraries": ["libruntime.so"],
                 "external_libraries": ["libruntime.so", "libascend_hal.so"],
                 "deferred_external_libraries": ["libascend_hal.so"],
                 "dependencies": ["wrapt==1.17.2"],

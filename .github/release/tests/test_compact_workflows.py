@@ -503,7 +503,7 @@ def test_exact_wheels_pass_runtime_validation_before_publication() -> None:
     validation = jobs["validate-wheel-runtimes"]
     assert set(validation["needs"]) == {"plan", "build-wheels"}
     assert validation["strategy"]["matrix"] == (
-        "${{ fromJSON(needs.plan.outputs.pypi_test_matrix) }}"
+        "${{ fromJSON(needs.plan.outputs.runtime_validation_matrix) }}"
     )
     run = next(
         step["run"]
@@ -924,7 +924,7 @@ def test_native_wheel_gate_uses_source_builders_without_publication() -> None:
         "resolve-upstreams",
         "plan-wheels",
         "build-wheels",
-        "validate-fallback-runtimes",
+        "validate-ascend-runtimes",
     }
     assert jobs["probe-runtimes"]["uses"] == ("./.github/workflows/_probe-runtime.yml")
     assert jobs["build-wheels"]["strategy"]["fail-fast"] is False
@@ -945,20 +945,20 @@ def test_native_wheel_gate_uses_source_builders_without_publication() -> None:
     assert "open-release" not in text
 
 
-def test_native_wheel_gate_requires_each_planned_fallback_runtime() -> None:
+def test_native_wheel_gate_requires_each_planned_ascend_runtime() -> None:
     jobs = _load("_native-wheel-gate.yml")["jobs"]
     plan = jobs["plan-wheels"]
-    validation = jobs["validate-fallback-runtimes"]
+    validation = jobs["validate-ascend-runtimes"]
     plan_step = next(step for step in plan["steps"] if step.get("id") == "plan")
-    assert "runtime fallback-matrix" in plan_step["run"]
-    assert "has_suffix_fallback" in plan["outputs"]
+    assert "runtime_validation_matrix" in plan_step["run"]
+    assert "has_ascend_runtimes" in plan["outputs"]
     assert set(validation["needs"]) == {"plan-wheels", "build-wheels"}
     assert "needs.plan-wheels.result == 'success'" in validation["if"]
     assert "needs.build-wheels.result == 'success'" in validation["if"]
-    assert "needs.plan-wheels.outputs.has_suffix_fallback == 'true'" in validation["if"]
+    assert "needs.plan-wheels.outputs.has_ascend_runtimes == 'true'" in validation["if"]
     assert validation["strategy"] == {
         "fail-fast": False,
-        "matrix": "${{ fromJSON(needs.plan-wheels.outputs.fallback_runtime_matrix) }}",
+        "matrix": "${{ fromJSON(needs.plan-wheels.outputs.ascend_runtime_matrix) }}",
     }
     assert validation["runs-on"] == "${{ matrix.runner }}"
     assert validation["permissions"] == {"contents": "read"}

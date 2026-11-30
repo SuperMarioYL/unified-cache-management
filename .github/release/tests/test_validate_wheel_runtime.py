@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -24,7 +25,9 @@ def local_wheel_runtime(tmp_path, monkeypatch):
     wheel.write_bytes(b"local Wheel")
     result = {
         "distribution": "uc-manager-cann901-a2",
+        "sha256": hashlib.sha256(wheel.read_bytes()).hexdigest(),
         "version": "0.2.0",
+        "required_runtime_libraries": ["libruntime.so"],
         "external_libraries": [],
         "deferred_external_libraries": [],
         "dependencies": ["wrapt==1.17.2"],
@@ -263,3 +266,21 @@ def test_runtime_requirements_are_checked_without_global_pip_state(monkeypatch) 
         assert "does not match" in str(error)
     else:
         raise AssertionError("wrong Runtime dependency version was accepted")
+
+
+def test_target_cann_may_replace_compiler_transitive_dependencies() -> None:
+    validate = runtime_validation.validate_external_resolution
+    compiler_libs = ["libascendcl.so", "libacl_rt_impl.so"]
+    target = {"libascendcl.so": {"/usr/local/Ascend/libascendcl.so"}}
+    required = {"libascendcl.so"}
+    validate(target, compiler_libs, set(), required=required)
+    with pytest.raises(RuntimeError, match="not resolved: libascendcl.so"):
+        validate({}, compiler_libs, set(), required=required)
+    with pytest.raises(RuntimeError, match="not deferred"):
+        validate(
+            target,
+            compiler_libs,
+            set(),
+            required=required,
+            missing={"libtarget_impl.so"},
+        )

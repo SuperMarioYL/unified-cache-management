@@ -244,6 +244,25 @@ test("a shared Wheel is selectable for every declared Runtime capability", () =>
   assert.equal(result.image, manifest.images[2]);
 });
 
+test("two CANN image versions install the same chip extra and Wheel", () => {
+  const manifest = fixture();
+  const shared = wheel({id: "a3-arm64", product: "vllm-ascend", extra: "cann-a3",
+    runtime: "cann-9.1.0", variant: "a3", soc: "ascend910_9391", architecture: "arm64"});
+  shared.capabilities.push({product: "vllm-ascend", accelerator: {
+    runtime: "cann-9.2.1", variant: "a3", soc_version: "ascend910_9391"}});
+  manifest.wheels = [shared];
+  manifest.images = shared.capabilities.map(({accelerator}) => image({
+    id: "vllm-ascend-" + accelerator.runtime, product: "vllm-ascend",
+    runtime: accelerator.runtime, variant: "a3", soc: accelerator.soc_version, architectures: ["arm64"]}));
+  refreshPythonAssets(manifest);
+  for (const env of manifest.images) {
+    const result = select(manifest, {engine: env.product, runtime: env.accelerator.runtime});
+    assert.equal(result.image, env);
+    assert.equal(result.wheel, shared);
+    assert.equal(result.pipCommand, 'pip install "uc-manager[cann-a3]==0.9.3"');
+  }
+});
+
 function ascendFixture() {
   const manifest = fixture();
   manifest.wheels = [];

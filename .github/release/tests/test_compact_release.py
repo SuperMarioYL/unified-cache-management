@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import copy
+import csv
 import importlib
 import json
 import sys
 import zipfile
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -95,71 +97,106 @@ def _plan(
     )
 
 
-@pytest.fixture
-def cann_fallback_plan():
-    document = _plan()
-    for wheel in document["wheels"]:
-        if wheel["backend"].startswith("cann-"):
-            wheel["builder"]["source_image"] = wheel["builder"]["source_image"].replace(
-                "9.0.1-", "9.0.1-beta.2-"
+def test_v091_ascend_release_replay() -> None:
+    """Replay the image/ABI rows of v0.9.1's public release-manifest.json offline."""
+    formal = policy.resolve(
+        repository="release-org/unified-cache-management",
+        dockerhub_namespace="docker.io/release-test",
+    )
+    formal["products"] = [
+        p for p in formal["products"] if p["id"] in {"sglang", "vllm-ascend"}
+    ]
+    products = {p["id"]: p for p in formal["products"]}
+    fixture = serialization.load_json(TAG_FIXTURE)
+    probes = []
+    legacy_wheels = set()
+    source = "quay.io/ascend/manylinux"
+    builder_tags = fixture["repositories"][source]["pages"][0]["tags"]
+    for product in products.values():
+        product["runtime_selectors"] = []
+        fixture["repositories"][product["runtime_repository"]] = {
+            "pages": [{"tags": []}]
+        }
+
+    with TAG_FIXTURE.with_name("v0.9.1-ascend.tsv").open() as snapshot:
+        for index, row in enumerate(csv.DictReader(snapshot, delimiter="\t")):
+            product = products[row["product"]]
+            repository, tag = product["runtime_repository"], row["tag"]
+            product["runtime_selectors"].append(
+                {"raw": "@" + tag, "tag": tag, "version": None}
             )
-    return document
-
-
-def test_fallback_matrix_covers_every_runtime_member(cann_fallback_plan) -> None:
-    document = cann_fallback_plan
-    image = next(
-        image
-        for image in document["images"]
-        if image["runtime"]["accelerator_runtime"].startswith("cann-")
+            fixture["repositories"][repository]["pages"][0]["tags"].append(tag)
+            variant, abi = row["variant"], row["abi"]
+            python = f"3.{abi[3:]}"
+            token = {"a2": "910b", "a3": "a3", "a5": "950"}[variant]
+            base = "9.0.0" if abi == "cp311" else "9.1.0"
+            floor = "manylinux_2_28" if abi == "cp311" else "manylinux_2_34"
+            builder_tag = f"{base}-{token}-{floor}-py{python}"
+            if builder_tag not in builder_tags:
+                builder_tags.append(builder_tag)
+            members = fixture["source_image_members"].setdefault(
+                f"{source}:{builder_tag}", {}
+            )
+            for arch_index, arch in enumerate(row["architectures"].split(",")):
+                digest = f"sha256:{2 * index + arch_index + 1:064x}"
+                members.setdefault(arch, digest)
+                legacy_wheels.add((row["runtime"], variant, abi, arch))
+                probes.append(
+                    {
+                        **fixture["runtime_probe"]["probes"][0],
+                        "product_id": row["product"],
+                        "tag": tag,
+                        "repository": repository,
+                        "request_id": f"runtime-{index}",
+                        "probe_id": f"runtime-{index}-{arch}",
+                        "runtime_ref": f"{repository}:{tag}",
+                        "target_repository": product["target_repository"],
+                        "runtime_digest": f"sha256:{index + 1:064x}",
+                        "image_reference": f"{repository}@{digest}",
+                        "backend": "cann-" + variant,
+                        "accelerator_runtime": row["runtime"],
+                        "soc_version": row["soc"],
+                        "cpu_arch": arch,
+                        "python_version": python,
+                        "python_abi": abi,
+                    }
+                )
+    fixture["runtime_probe"]["probes"] = probes
+    formal["runtime_selectors"] = {
+        key: p["runtime_selectors"] for key, p in products.items()
+    }
+    selection = upstream.resolve_upstreams(formal, tag_fixture=fixture)
+    plan = planner.resolve_plan(
+        formal,
+        runtime_selection=selection,
+        builder_catalog=_builder_catalog(formal, selection),
+        route="release",
     )
-    second = copy.deepcopy(image)
-    second["id"] += "-openeuler"
-    second["runtime"]["image_reference"] = (
-        "quay.io/ascend/vllm-ascend@sha256:" + "d" * 64
-    )
-    document["images"].append(second)
-
-    selected = planner.fallback_runtime_matrix(document)["include"]
-    expected = [
-        image
-        for image in document["images"]
-        if image["runtime"]["accelerator_runtime"].startswith("cann-")
-    ]
-    assert [
-        (item["wheel_id"], item["runtime_image"], item["runner"]) for item in selected
-    ] == [
-        (image["wheel_id"], image["runtime"]["image_reference"], image["runner"])
-        for image in expected
-    ]
-    assert all("id" not in item for item in selected)
-    assert {item["runtime_cann_version"] for item in selected} == {"9.0.1"}
-    assert {item["builder_cann_version"] for item in selected} == {"9.0.1-beta.2"}
-
-
-@pytest.mark.parametrize("version", ["9.0.1", "9.0.1-beta.2"])
-def test_exact_cann_versions_need_no_fallback_matrix(cann_fallback_plan, version):
-    document = cann_fallback_plan
-    for image in document["images"]:
-        if image["runtime"]["accelerator_runtime"].startswith("cann-"):
-            image["runtime"]["accelerator_runtime"] = "cann-" + version
-    for wheel in document["wheels"]:
-        wheel["builder"]["source_image"] = wheel["builder"]["source_image"].replace(
-            "9.0.1-beta.2-", version + "-"
+    assert len(legacy_wheels) == 16
+    assert Counter(w["python_abi"] for w in plan["wheels"]) == {"cp311": 4, "cp312": 6}
+    assert {w["runtime_variant"] for w in plan["wheels"]} == {
+        "cann-a2",
+        "cann-a3",
+        "cann-a5",
+    }
+    validations = {
+        r["runtime_image"]: r["wheel_id"]
+        for r in plan["runtime_validation_matrix"]["include"]
+    }
+    assert set(validations) == {p["image_reference"] for p in probes}
+    for image in plan["images"]:
+        assert validations[image["runtime"]["image_reference"]] == image["wheel_id"]
+    for wheel in plan["wheels"]:
+        targets = {
+            i["runtime"]["accelerator_runtime"]
+            for i in plan["images"]
+            if i["wheel_id"] == wheel["id"]
+        }
+        assert targets == (
+            {"cann-9.0.0"}
+            if wheel["python_abi"] == "cp311"
+            else {"cann-9.1.0", "cann-9.2.1"}
         )
-    assert planner.fallback_runtime_matrix(document) == {"include": []}
-
-
-@pytest.mark.parametrize("version", ["9.1.0", "9.0.1-beta.1"])
-def test_fallback_matrix_rejects_unapproved_substitution(cann_fallback_plan, version):
-    image = next(
-        image
-        for image in cann_fallback_plan["images"]
-        if image["runtime"]["accelerator_runtime"].startswith("cann-")
-    )
-    image["runtime"]["accelerator_runtime"] = "cann-" + version
-    with pytest.raises(ValueError, match="unsupported CANN Builder substitution"):
-        planner.fallback_runtime_matrix(cann_fallback_plan)
 
 
 def _write_wheel_fixture(
@@ -202,6 +239,8 @@ def _wheel_result_task(cpu_arch: str) -> dict[str, str]:
     return {
         "id": f"cuda130-cp312-{cpu_arch}",
         "dist_name": "uc-manager-cuda-cu130",
+        "backend": "cuda",
+        "host_libraries": [],
         "wheel_version": "0.7.60rc1",
         "python_abi": "cp312",
         "cpu_arch": cpu_arch,
@@ -468,9 +507,9 @@ def test_plan_projects_runtime_referenced_distributions_from_platform_policy() -
     plan = _plan()
 
     assert plan["publish"]["pypi"]["distributions"] == [
-        "release-org-uc-manager-cann901-a2",
-        "release-org-uc-manager-cann901-a3",
-        "release-org-uc-manager-cann901-a5",
+        "release-org-uc-manager-cann-a2",
+        "release-org-uc-manager-cann-a3",
+        "release-org-uc-manager-cann-a5",
         "release-org-uc-manager-cuda-cu129",
         "release-org-ucm-toolkit",
     ]
@@ -484,9 +523,9 @@ def test_plan_projects_runtime_referenced_distributions_from_platform_policy() -
         "distribution": "release-org-uc-manager",
         "version": "0.7.60rc1",
         "extras": {
-            "cann901-a2": "release-org-uc-manager-cann901-a2==0.7.60rc1",
-            "cann901-a3": "release-org-uc-manager-cann901-a3==0.7.60rc1",
-            "cann901-a5": "release-org-uc-manager-cann901-a5==0.7.60rc1",
+            "cann-a2": "release-org-uc-manager-cann-a2==0.7.60rc1",
+            "cann-a3": "release-org-uc-manager-cann-a3==0.7.60rc1",
+            "cann-a5": "release-org-uc-manager-cann-a5==0.7.60rc1",
             "cu129": "release-org-uc-manager-cuda-cu129==0.7.60rc1",
             "toolkit": "release-org-ucm-toolkit==0.7.60rc1",
         },
