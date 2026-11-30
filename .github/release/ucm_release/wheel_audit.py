@@ -15,13 +15,6 @@ AUDITWHEEL_ELF_TREE_MARKER = "DEBUG:auditwheel.wheel_abi:full_elftree:\n"
 SONAME_PATTERN = r"lib[a-zA-Z0-9_.+-]+\.so(?:\.[0-9]+)*"
 
 
-def deferred_policy_for_distribution(distribution: str) -> set[str]:
-    """Return runtime libraries intentionally supplied by CANN 9.0 hosts."""
-    if "cann900-" in distribution.lower():
-        return {"libascend_hal.so"}
-    return set()
-
-
 def validate_external_soname(soname: str) -> None:
     if re.fullmatch(SONAME_PATTERN, soname) is None or soname == "libmetrics.so":
         raise ValueError(f"invalid external runtime SONAME: {soname!r}")

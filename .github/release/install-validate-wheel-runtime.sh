@@ -21,6 +21,13 @@ test -n "${wheel}"
 test "$(jq -r '.distribution' "${result}")" = "${BACKEND_DISTRIBUTION}"
 wheel="$(realpath "${wheel}")"
 wheel_name="$(basename "${wheel}")"
+wheel_sha256="$(jq -er '.sha256' "${result}")"
+read -r actual_sha256 _ < <(sha256sum "${wheel}")
+if [ "${actual_sha256}" != "${wheel_sha256}" ]; then
+  echo "Wheel digest mismatch for ${wheel_name}" >&2
+  exit 1
+fi
+echo "Validating ${wheel_name} sha256:${wheel_sha256} in ${RUNTIME_IMAGE}"
 external_libraries="$(jq -c '.external_libraries' "${result}")"
 deferred_external_libraries="$(jq -c '.deferred_external_libraries' "${result}")"
 runtime_requirements="$(jq -ce '.dependencies | select(type == "array")' "${result}")"

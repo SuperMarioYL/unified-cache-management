@@ -66,6 +66,7 @@ def _plan() -> dict[str, object]:
             {
                 "id": "cuda129-cp312-amd64",
                 "dist_name": "uc-manager-cuda-cu129",
+                "host_libraries": [],
                 "wheel_version": "0.7.62rc1",
                 "python_abi": "cp312",
                 "cpu_arch": "amd64",

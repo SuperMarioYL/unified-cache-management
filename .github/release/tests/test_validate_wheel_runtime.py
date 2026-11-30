@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -24,6 +25,7 @@ def local_wheel_runtime(tmp_path, monkeypatch):
     wheel.write_bytes(b"local Wheel")
     result = {
         "distribution": "uc-manager-cann901-a2",
+        "sha256": hashlib.sha256(wheel.read_bytes()).hexdigest(),
         "version": "0.2.0",
         "external_libraries": [],
         "deferred_external_libraries": [],
