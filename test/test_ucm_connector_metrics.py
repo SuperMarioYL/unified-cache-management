@@ -362,6 +362,7 @@ def _install_stubs():
     _install_module(
         "vllm.platforms",
         current_platform=SimpleNamespace(
+            is_cuda=lambda: True,
             is_cuda_alike=lambda: True,
             device_type="cuda",
         ),
@@ -1347,13 +1348,13 @@ def test_ucm_connector_uses_fawa_lite_when_lite_and_fawa_are_both_enabled(monkey
     )
 
     connector = UCMConnector(
-        _vllm_config(launch_config={"use_lite": True, "pd_wait_timeout_s": 3.5}),
+        _vllm_config(launch_config={"use_lite": True, "pd_wait_timeout_s": 12}),
         KVConnectorRole.SCHEDULER,
         kv_cache_config=SimpleNamespace(kv_cache_groups=[]),
     )
 
     assert type(connector.connector) is FakeFawaLiteConnector
-    assert connector.pd_wait_timeout_s == 3.5
+    assert connector.pd_wait_timeout_s == 12
 
 
 def test_ucm_connector_drains_dispatcher_vllm_connector_snapshot():
