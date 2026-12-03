@@ -2102,9 +2102,19 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 indices = np.maximum(indices, 0)
                 return np.array(group_block_ids)[indices].tolist()
         # FA rows map each canonical hash block to its containing group block.
-        return np.array(group_block_ids)[
-            window_boundary_token_idx // group_meta.token_block_size
-        ].tolist()
+        # The boundary can land exactly one past the last block (e.g. when a
+        # window ends on a block boundary), which used to raise
+        # "IndexError: index N is out of bounds for axis 0 with size N" and kill
+        # the entire decode engine -- the seven sibling DP ranks then died on
+        # the next all_reduce with "Connection closed by peer".  Clamp to the
+        # last existing block instead of crashing; that is also the semantically
+        # correct mapping for a boundary sitting at the end of the last block.
+        fa_indices = window_boundary_token_idx // group_meta.token_block_size
+        if fa_indices.size and group_block_ids:
+            last = len(group_block_ids) - 1
+            if int(fa_indices.max()) > last:
+                fa_indices = np.minimum(fa_indices, last)
+        return np.array(group_block_ids)[fa_indices].tolist()
 
     def _generate_dispatch_meta(
         self,

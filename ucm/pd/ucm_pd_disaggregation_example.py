@@ -719,7 +719,12 @@ class ProxyMetrics:
         ):
             self.requests.labels(backend, outcome)
         self.backend = backend
-        buckets = (0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 480, 600)
+        # PD stage timings land in the 1-5 s band (prefill_http ~2.8 s,
+        # d_send_to_first_token ~1.8 s), where the original ladder only had
+        # 1 / 2.5 / 5 -- so p50 could only be reported as a 1.5 s-wide bucket.
+        buckets = (0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 0.75, 1,
+                   1.25, 1.5, 1.75, 2, 2.25, 2.5, 2.75, 3, 3.5, 4, 4.5, 5,
+                   7.5, 10, 15, 30, 60, 120, 480, 600)
         descriptions = {
             "ttft": "Proxy request arrival to first generated streaming output.",
             "prefill_http": "Time spent in P HTTP calls for the logical request.",
@@ -1062,6 +1067,7 @@ class SharedProxyScheduler:
         decoder_load: float,
         release_prefill_kv: bool,
         observation: tuple[str, dict[str, float]],
+        request_id: str = "",
     ) -> None:
         with self._lock:
             if release_prefill_kv:
@@ -1069,6 +1075,21 @@ class SharedProxyScheduler:
             self._release_load(ServerRole.DECODE, decoder_key, decoder_load, active_tokens=True)
             self.request_num = max(0, self.request_num - 1)
         self._metrics.observe(*observation)
+        # pdprof/analysis.py:read_proxy() only understands lines shaped
+        #   pd_request_timing request_id=... kv_status=... <stage>_ms=...
+        # The online --timing-* emitters were removed from this proxy, so without
+        # this line handoff_ms / prefill_http_ms / p_response_to_d_send_ms /
+        # d_send_to_first_token_ms are all n=0 no matter how many rounds run.
+        # Only stages this process actually measured are written, so a missing
+        # key means "not observed", never zero.
+        outcome, durations = observation
+        if request_id and durations:
+            fields = [f"request_id={request_id}", "kv_status=observed"]
+            for stage in ("prefill_http", "p_response_to_d_send", "d_send_to_first_token", "ttft"):
+                seconds = durations.get(stage)
+                if seconds is not None:
+                    fields.append(f"{stage}_ms={seconds * 1000.0:.3f}")
+            logger.info("pd_request_timing %s", " ".join(fields))
 
     def render_metrics(self) -> bytes:
         return generate_latest(self._metrics.registry)
@@ -1567,7 +1588,8 @@ async def _abort_prefill_selection(
     if is_initial_request:
         status = "cancelled" if isinstance(error, asyncio.CancelledError) else "upstream_error"
         await runtime.schedule("finish_request", prefiller_key, prefiller_score, None, 0.0, release_prefill_kv=True,
-                               observation=timing.observation(status))
+                               observation=timing.observation(status),
+                               request_id=getattr(timing, "request_id", ""))
     else:
         await runtime.schedule("release_prefill_kv", prefiller_key, prefiller_score)
 
@@ -1581,6 +1603,7 @@ async def _finish_instance(runtime: WorkerRuntime, info: InstanceInfo, *, releas
         info.decoder_score,
         release_prefill_kv,
         observation=info.timing.observation(status),
+        request_id=info.request_id,
     )
     info.decoder_released = True
 
