@@ -29,6 +29,8 @@ This script instantiates the connector exactly like runtime code (no mocks) and
 benchmarks `wait_for_save` (dump) and `start_load_kv` (load). 
 """
 
+from __future__ import annotations
+
 import csv
 import math
 import multiprocessing
@@ -37,26 +39,17 @@ import secrets
 import time
 import traceback
 from dataclasses import dataclass
-from typing import Dict, List, Tuple, Union
+from typing import TYPE_CHECKING, Dict, List, Tuple, Union
 from unittest.mock import patch
 
 import torch
-from vllm.config import (
-    CacheConfig,
-    DeviceConfig,
-    KVTransferConfig,
-    ModelConfig,
-    ParallelConfig,
-    VllmConfig,
-)
-from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 
-from ucm.integration.vllm.ucm_connector import (
-    RequestDispatchMeta,
-    UCMConnector,
-    UCMConnectorMetadata,
-)
 from ucm.logger import init_logger
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+
+    from ucm.integration.vllm.ucm_connector import UCMConnector
 
 logger = init_logger(__name__)
 
@@ -126,6 +119,15 @@ def build_vllm_config(
     transfer_stream_number: int,
     use_direct: bool,
 ) -> VllmConfig:
+    from vllm.config import (
+        CacheConfig,
+        DeviceConfig,
+        KVTransferConfig,
+        ModelConfig,
+        ParallelConfig,
+        VllmConfig,
+    )
+
     cache_config = CacheConfig(
         block_size=block_size,
         gpu_memory_utilization=0.9,
@@ -246,6 +248,11 @@ def run_once(
     batch_size: int,
     is_mla: bool,
 ) -> Tuple[Tuple[float, float, float], Tuple[float, float, float]]:
+    from ucm.integration.vllm.ucm_connector import (
+        RequestDispatchMeta,
+        UCMConnectorMetadata,
+    )
+
     dump_hashes = hashes[:batch_size]
 
     metadata = UCMConnectorMetadata()
@@ -319,6 +326,10 @@ def run_test(
     transfer_stream_number: int,
     use_direct: bool,
 ) -> Tuple[float, float, float, float, float, float]:
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+
+    from ucm.integration.vllm.ucm_connector import UCMConnector
+
     block_dim = head_size * num_head
     io_size = block_dim * block_len * block_elem_size
     block_size = io_size * block_layer

@@ -2,7 +2,7 @@ import copy
 import math
 import os
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Iterator, List, Optional
 
@@ -35,6 +35,7 @@ from ucm.integration.vllm.ucm_connector import (
     UCMConnectorMetadata,
     UCMDirectConnector,
     UCMLiteConnector,
+    _is_pd_prefill,
     _report_pd_load_result,
     _record_counter,
     _scheduler_read_block_size,
@@ -42,6 +43,7 @@ from ucm.integration.vllm.ucm_connector import (
     _use_ucm_connector_cpu_affinity,
 )
 from ucm.logger import init_logger
+from ucm.metrics_config import metrics_enabled
 from ucm.shared.metrics import ucmmetrics
 from ucm.sparse.state import has_ucm_sparse
 from ucm.store.factory_v1 import UcmConnectorFactoryV1
@@ -1674,6 +1676,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         # group manager only lives on the scheduler side, where ``self._seed``
         # and ``self.request_hasher`` are populated by the parent ctor.
         self.group_manager: Optional[KVCacheGroupManager] = None
+        self._logical_group_bytes: dict[int, int | None] = {}
         if role == KVConnectorRole.SCHEDULER:
             self.group_manager = KVCacheGroupManager(
                 kv_cache_config=kv_cache_config,
@@ -1806,6 +1809,58 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             return self.group_manager.lcm_block_size
         return self.block_size
 
+    def estimate_metadata_logical_bytes(
+        self, metadata: UCMConnectorMetadata
+    ) -> tuple[int, int]:
+        """Return logical load and save bytes, omitting a direction with unknown geometry."""
+        # Only rank zero publishes the HLA layout. Its groups alone cannot
+        # describe the layers owned by other pipeline stages.
+        if self._vllm_config.parallel_config.pipeline_parallel_size > 1:
+            return 0, 0
+        loads: Counter[int] = Counter()
+        saves: Counter[int] = Counter()
+        for request in metadata.request_meta.values():
+            # Restoring a checkpoint can copy one state key to both the checkpoint
+            # and running slots. It represents one logical block for this request.
+            for counts, groups, keys in (
+                (loads, request.load_group_ids, request.load_block_ids[0]),
+                (saves, request.dump_group_ids, request.dump_block_ids[0]),
+            ):
+                counts.update(gid for gid, _ in set(zip(groups, keys)))
+
+        for gid in (loads.keys() | saves.keys()) - self._logical_group_bytes.keys():
+            size = self._read_logical_block_size(group=gid)
+            if size is None:
+                # Worker registration precedes scheduling; the published
+                # geometry stays fixed for this engine's lifetime.
+                self._logical_group_bytes[gid] = None
+                continue
+            # PCP replicates TP shards except at TP=1, where state groups
+            # have one distinct store namespace per PCP rank (_scope_blocks_pcp).
+            if gid in self._state_group_ids:
+                owners = self.tp_size if self.tp_size > 1 else self.pcp_world_size
+            else:
+                owners = self._distinct_attention_shards()
+            self._logical_group_bytes[gid] = size * owners
+
+        def total(counts: Counter[int]) -> int:
+            nbytes = 0
+            for gid, count in counts.items():
+                size = self._logical_group_bytes[gid]
+                if size is None:
+                    return 0
+                nbytes += count * size
+            return nbytes
+
+        return total(loads), total(saves)
+
+    def max_reusable_prefix_tokens(self, total_tokens: int) -> int:
+        # State checkpoints can only resume at complete LCM block boundaries.
+        block_size = self.get_block_size()
+        return (
+            super().max_reusable_prefix_tokens(total_tokens) // block_size * block_size
+        )
+
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
     ) -> tuple[int, bool]:
@@ -1845,9 +1900,8 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         # recompute (avoids dispatching the batch as uniform decode into
         # FULL cudagraph; for hybrid also avoids the last blocks whose
         # mamba state may not be valid in HBM at dump time).
-        recompute_tokens = self._get_full_hit_recompute_tokens()
-        max_hit_lcm_blocks = max(
-            0, (request.num_tokens - recompute_tokens) // lcm_block_size
+        max_hit_lcm_blocks = (
+            self.max_reusable_prefix_tokens(request.num_tokens) // lcm_block_size
         )
         total_lcm_blocks = request.num_tokens // lcm_block_size
 
@@ -1924,6 +1978,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         )
 
         self.requests_meta[request.request_id] = HLARequestMeta(
+            is_pd_prefill=_is_pd_prefill(request),
             ucm_block_ids=primary_block_ids,
             hbm_hit_block_num=hbm_hit_block_num,
             total_hit_block_num=total_hit_block_num,
@@ -2143,6 +2198,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         req_meta.token_processed += new_tokens
 
         return HLARequestDispatchMeta(
+            is_pd_prefill=req_meta.is_pd_prefill,
             load_block_ids=(load_ucm_block_ids, load_vllm_block_ids),
             dump_block_ids=(dump_ucm_block_ids, dump_vllm_block_ids),
             load_full_attn_count=load_full_attn_count,
@@ -2434,6 +2490,9 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             config["shard_size"] = shard_size * self.blocks_per_chunk
             config["block_size"] = block_size * self.blocks_per_chunk
             self._publish_block_size(config["block_size"])
+            if metrics_enabled(self.launch_config):
+                for gid, size in kv_cache_layout.direct_group_bytes.items():
+                    self._publish_logical_block_size(size, group=gid)
             buffer_addrs = kv_cache_layout.base_ptrs.reshape(-1).tolist()
             buffer_sizes = kv_cache_layout.buffer_sizes.reshape(-1).tolist()
             gpu_kv_buffer_set = set()
@@ -2843,9 +2902,9 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 self._rank_consistency.finish_dump(set(block_ids_by_request))
                 return
 
+            wait_start = time.perf_counter()
             try:
                 self._rank_consistency.wait_dump(task)
-                save_end_time = time.perf_counter() * 1000
             except Exception as e:
                 logger.error_limit(
                     f"wait for dump kv cache failed. {type(e).__name__}: {e}"
@@ -2853,13 +2912,15 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 self._rank_consistency.finish_dump(set(block_ids_by_request))
                 return
             finally:
+                wait_end = time.perf_counter()
+                self._add_pd_save_wait(block_ids_by_request, wait_end - wait_start)
                 if self.enable_event_sync and event_handle and self.device is not None:
                     self.device.destroy_event_handle(event_handle)
 
             self._rank_consistency.finish_dump(set(block_ids_by_request))
             ucmmetrics.update_stats(
                 {
-                    "save_duration": save_end_time - save_start_time,
+                    "save_duration": wait_end * 1000 - save_start_time,
                     "save_bytes_total": save_bytes,
                 }
             )
@@ -2950,6 +3011,7 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
             dict
         )
         self._state_group_ids = state_group_ids(kv_cache_config)
+        self._save_started_at: float | None = None
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         """Layerwise registration: per-pair store + deferred commit plan.
@@ -3037,6 +3099,8 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
             sel_unscoped = [unscoped_ucm[i] for i in selected]
             try:
                 ptrs = layout.extract_layer_addrs(layer_name, sel_vllm)
+                if self._load_started_at is None:
+                    self._load_started_at = time.perf_counter()
                 task = self._rank_consistency.submit_load(
                     self.store,
                     {request_id: sel_unscoped},
@@ -3072,7 +3136,8 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
         """
         metadata = self._get_connector_metadata()
         assert isinstance(metadata, UCMConnectorMetadata)
-        for request_id, task in self.load_tasks.pop(pair_key, {}).items():
+        tasks = self.load_tasks.pop(pair_key, {})
+        for request_id, task in tasks.items():
             try:
                 self._rank_consistency.wait_load(task)
             except Exception as e:
@@ -3088,19 +3153,55 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
                     layout = self.kv_cache_layout
                     assert isinstance(layout, HybridLinearAttentionLayout)
                     layout.unpack_ple_blocks(ple_ids)
-                pending = self._pd_pending_pairs.get(request_id)
+                pending = self._pending_load_pairs.get(request_id)
                 if pending and pair_key in pending:
                     pending.remove(pair_key)
-                    if not pending and request_id not in self._failure_req_ids:
+                    if (
+                        not pending
+                        and request_id not in self._failure_req_ids
+                        and request_id in metadata.pd_handoff_req_ids
+                    ):
                         _report_pd_load_result(self, metadata, request_id)
+        if tasks:
+            self._load_finished_at = time.perf_counter()
         self._load_bytes_total += self._load_bytes_by_pair.pop(pair_key, 0)
 
     def _record_load_bytes(self) -> None:
         if self._load_bytes_recorded:
             return
         if self._load_bytes_total > 0:
-            ucmmetrics.update_stats({"load_bytes_total": self._load_bytes_total})
+            stats = {"load_bytes_total": self._load_bytes_total}
+            if self._load_started_at is not None and self._load_finished_at is not None:
+                completed = [
+                    len(scoped_keys)
+                    for req_id, _, scoped_keys, _, _ in self.request_data
+                    if req_id not in self._failure_req_ids
+                    and self._pending_load_pairs.get(req_id) == set()
+                ]
+                if completed:
+                    stats.update(
+                        load_requests_num=len(completed),
+                        load_blocks_num=sum(completed),
+                        load_duration=1000
+                        * (self._load_finished_at - self._load_started_at),
+                    )
+            ucmmetrics.update_stats(stats)
         self._load_bytes_recorded = True
+
+    def _submit_dump_shards(self, keys, slots, addrs, payload_bytes: int) -> None:
+        """Queue a layer, padding, or commit write under the same batch barrier."""
+        _, _, _, request_ids, block_ids_by_request = self._dump_plan
+        event_handle = self._get_event_handle()
+        started = self._save_started_at
+        if started is None:
+            started = time.perf_counter()
+        task = self._rank_consistency.submit_dump(
+            self.store, block_ids_by_request, keys, slots, addrs, event_handle
+        )
+        self._dump_tasks.append(PendingDumpTask(task, request_ids, event_handle))
+        self._save_started_at = started
+        self._save_bytes_total += payload_bytes
+        self.is_save = True
 
     def _submit_layer_dump(self, layer_name: str) -> None:
         """Dump one layer's group-owned blocks into its pair's shard.
@@ -3121,8 +3222,8 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
             scoped_ucm_ids,
             scoped_vllm_ids,
             scoped_group_ids,
-            dump_request_ids,
-            block_ids_by_request,
+            _,
+            _,
         ) = plan
         if not scoped_ucm_ids:
             self._dumped_group_slots.add(pair_key)
@@ -3141,26 +3242,12 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
             if layer_name == getattr(layout, "ple_layer_name", None):
                 layout.pack_ple_blocks(sel_vllm)
             ptrs = layout.extract_layer_addrs(layer_name, sel_vllm)
-            event_handle = self._get_event_handle()
-            task = self._rank_consistency.submit_dump(
-                self.store,
-                block_ids_by_request,
+            self._submit_dump_shards(
                 sel_ucm,
                 [slot] * len(sel_ucm),
                 ptrs,
-                event_handle,
+                len(sel_ucm) * layout.layer_column_bytes[layer_name],
             )
-            self._dump_tasks.append(
-                PendingDumpTask(
-                    task=task,
-                    request_ids=set(dump_request_ids),
-                    event_handle=event_handle,
-                )
-            )
-            self._save_bytes_total += (
-                len(sel_ucm) * layout.layer_column_bytes[layer_name]
-            )
-            self.is_save = True
             self._dumped_group_slots.add(pair_key)
         except Exception as e:
             logger.error(
@@ -3183,8 +3270,8 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
             scoped_ucm_ids,
             _scoped_vllm_ids,
             scoped_group_ids,
-            dump_request_ids,
-            block_ids_by_request,
+            _,
+            _,
         ) = plan
         if not scoped_ucm_ids:
             return
@@ -3211,23 +3298,7 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
             return
         addrs = np.zeros((len(hole_ids), layout.width), dtype=np.uint64)
         try:
-            event_handle = self._get_event_handle()
-            task = self._rank_consistency.submit_dump(
-                self.store,
-                block_ids_by_request,
-                hole_ids,
-                hole_slots,
-                addrs,
-                event_handle,
-            )
-            self._dump_tasks.append(
-                PendingDumpTask(
-                    task=task,
-                    request_ids=set(dump_request_ids),
-                    event_handle=event_handle,
-                )
-            )
-            self.is_save = True
+            self._submit_dump_shards(hole_ids, hole_slots, addrs, 0)
         except Exception as e:
             logger.error(
                 f"submit unowned slot dump task failed. {type(e).__name__}: {e}"
@@ -3248,8 +3319,8 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
             scoped_ucm_ids,
             scoped_vllm_ids,
             scoped_group_ids,
-            dump_request_ids,
-            block_ids_by_request,
+            _,
+            _,
         ) = plan
         if not scoped_ucm_ids:
             return
@@ -3267,24 +3338,12 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
             addrs[selected] = layout.extract_layer_addrs(commit_layer, sel_vllm)
             save_bytes += len(selected) * layout.layer_column_bytes[commit_layer]
         try:
-            event_handle = self._get_event_handle()
-            task = self._rank_consistency.submit_dump(
-                self.store,
-                block_ids_by_request,
+            self._submit_dump_shards(
                 scoped_ucm_ids,
                 [self._max_slot] * len(scoped_ucm_ids),
                 np.ascontiguousarray(addrs),
-                event_handle,
+                save_bytes,
             )
-            self._dump_tasks.append(
-                PendingDumpTask(
-                    task=task,
-                    request_ids=set(dump_request_ids),
-                    event_handle=event_handle,
-                )
-            )
-            self._save_bytes_total += save_bytes
-            self.is_save = True
         except Exception as e:
             logger.error(f"submit commit dump task failed. {type(e).__name__}: {e}")
 
@@ -3320,7 +3379,9 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         metadata = self._get_connector_metadata()
         assert isinstance(metadata, UCMConnectorMetadata)
-        self._pd_pending_pairs: dict[str, set[tuple[int, int]]] = {}
+        self._load_started_at: float | None = None
+        self._load_finished_at: float | None = None
+        self._pending_load_pairs: dict[str, set[tuple[int, int]]] = {}
         self._reset_transfer_state()
         self._prepare_load_plan(metadata)
 
@@ -3328,17 +3389,16 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
             return
 
         # Several layers can alias one (group, slot) Store task on this rank.
-        if metadata.pd_handoff_req_ids:
-            for request_id, _, _, _, scoped_groups in self.request_data:
-                if request_id in metadata.pd_handoff_req_ids:
-                    groups = set(scoped_groups)
-                    self._pd_pending_pairs[request_id] = {
-                        (self.layer_to_group[name], self.layer_to_slot[name])
-                        for name in self.layer_order
-                        if self.layer_to_group[name] in groups
-                    }
-                    if not self._pd_pending_pairs[request_id]:
-                        _report_pd_load_result(self, metadata, request_id, skipped=True)
+        pairs_by_group = defaultdict(set)
+        for name in self.layer_order:
+            gid = self.layer_to_group[name]
+            pairs_by_group[gid].add((gid, self.layer_to_slot[name]))
+        for request_id, _, _, _, scoped_groups in self.request_data:
+            pairs = set().union(*(pairs_by_group[gid] for gid in set(scoped_groups)))
+            if pairs:
+                self._pending_load_pairs[request_id] = pairs
+            elif request_id in metadata.pd_handoff_req_ids:
+                _report_pd_load_result(self, metadata, request_id, skipped=True)
 
         # Ensure do_mamba_copy_block (preprocess_mamba, compute stream)
         # has completed before load DMA (store stream) can overwrite the
@@ -3430,14 +3490,16 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
         if pair_key not in self._waited_group_slots:
             self._waited_group_slots.add(pair_key)
             self._wait_layer_load_pair(pair_key)
-            if pos == len(self.layer_order) - 1:
-                self._record_load_bytes()
         self._wait_ple_on_same_layer(layer_name)
         # Keep at most two layers in flight: the next position was normally
         # submitted two waits ago; resubmitting is a no-op and covers a gap
         # where an earlier layer's wait hook never fired.
         self._submit_layer_load(pos + 1)
         self._submit_layer_load(pos + 2)
+        if pos == len(self.layer_order) - 1 and not any(
+            self._pending_load_pairs.values()
+        ):
+            self._record_load_bytes()
 
     def save_kv_layer(
         self,
@@ -3480,7 +3542,13 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
         if self._dump_plan is not None:
             self._submit_unowned_slot_dumps()
             self._submit_commit_dump()
-        self._wait_dump_tasks()
+        if self._dump_tasks:
+            wait_start = time.perf_counter()
+            self._wait_dump_tasks()
+            _, _, _, _, block_ids_by_request = self._dump_plan
+            self._add_pd_save_wait(
+                block_ids_by_request, time.perf_counter() - wait_start
+            )
 
         self._record_load_bytes()
         if not self.is_save:
@@ -3495,8 +3563,15 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
         dump_request_ids = self._dump_plan[3] if self._dump_plan is not None else set()
         self._rank_consistency.finish_dump(dump_request_ids)
         if self._save_bytes_total > 0:
-            ucmmetrics.update_stats({"save_bytes_total": self._save_bytes_total})
+            ucmmetrics.update_stats(
+                {
+                    "save_bytes_total": self._save_bytes_total,
+                    "save_duration": (time.perf_counter() - self._save_started_at)
+                    * 1000,
+                }
+            )
             self._save_bytes_total = 0
+        self._save_started_at = None
         # Clear the per-step dedup sets here (mirroring direct mode): with
         # the post-forward load order, start_load_kv no longer clears them
         # between steps.

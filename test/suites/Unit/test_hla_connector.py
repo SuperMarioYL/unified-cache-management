@@ -9,7 +9,7 @@ import ast
 import math
 import sys
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -94,15 +94,15 @@ def hla():
             "compute_all_group_block_ids",
         },
         "HybridLinearAttentionLayout": {
-            "_tokens_per_state",
-            "_has_glm53_layout",
             "_build_layout",
-            "_build_glm53_ascend_layout",
-            "_validate_glm53_ascend_descriptors",
-            "_build_glm53_ascend_row",
-            "_finalize_glm53_ascend_columns",
-            "_finalize_layout_arrays",
-            "_extract_group_addrs",
+            "_map_layers_to_slots",
+            "_layer_components",
+            "_build_layer_anchors",
+            "_finalize_layer_arrays",
+            "_column_base",
+            "direct_store_config",
+            "extract_layer_addrs",
+            "extract_block_addrs",
         },
         "UCMHybridLinearAttentionConnector": {
             "_scope_blocks",
@@ -114,18 +114,23 @@ def hla():
             "build_connector_meta",
             "start_load_kv",
             "_mark_load_failed",
+            "_prepare_load_plan",
+            "estimate_metadata_logical_bytes",
         },
         "UCMHybridLinearAttentionLayerWiseConnector": {
             "_submit_layer_load",
-            "_plan_row_saves",
+            "_submit_layer_dump",
+            "_submit_dump_shards",
+            "_submit_unowned_slot_dumps",
+            "_submit_commit_dump",
+            "_wait_dump_tasks",
+            "save_kv_layer",
             "wait_for_save",
             "_is_full_cudagraph",
             "start_load_kv",
-            "_submit_request_load_tasks_for_row",
-            "_wait_row_load",
             "_wait_layer_load_pair",
-            "_mark_load_failed",
-            "_record_layerwise_load_bytes",
+            "_drain_unwaited_loads",
+            "_record_load_bytes",
         },
     }
     nodes = []
@@ -138,7 +143,11 @@ def hla():
         }:
             nodes.append(node)
         elif isinstance(node, ast.ClassDef) and node.name in methods:
-            node.bases = []
+            node.bases = (
+                [ast.Name(id="UCMHybridLinearAttentionConnector", ctx=ast.Load())]
+                if node.name == "UCMHybridLinearAttentionLayerWiseConnector"
+                else []
+            )
             node.body = [
                 item
                 for item in node.body
@@ -161,6 +170,7 @@ def hla():
         "RequestMeta",
         "RequestDispatchMeta",
         "UCMConnectorMetadata",
+        "PendingDumpTask",
         "build_kv_hash_meta",
         "_get_sparse_c8_flags",
     }
@@ -180,6 +190,7 @@ def hla():
         "time": time,
         "np": np,
         "defaultdict": defaultdict,
+        "Counter": Counter,
         "dataclass": dataclass,
         "field": field,
         "Callable": Callable,
@@ -209,9 +220,6 @@ def hla():
         ast.Module(body=[future, *nodes], type_ignores=[])
     )
     exec(compile(module, str(HLA_PATH), "exec"), namespace)
-    namespace["UCMHybridLinearAttentionLayerWiseConnector"]._mark_load_failed = (
-        namespace["UCMHybridLinearAttentionConnector"]._mark_load_failed
-    )
     return SimpleNamespace(**namespace)
 
 
@@ -370,6 +378,7 @@ def test_layerwise_load_distributes_only_shared_mla_group(
     connector._submitted_group_slots = set()
     connector._failure_req_ids = set()
     connector._load_bytes_by_pair = defaultdict(int)
+    connector._load_started_at = None
     connector.load_tasks = defaultdict(dict)
     connector._kv_cache_config = SimpleNamespace(
         kv_cache_groups=[
@@ -496,124 +505,42 @@ def test_tail_is_excluded_from_hashes_and_lcm_without_renumbering(hla):
 
 
 @pytest.mark.parametrize(
-    "fields,expected",
+    "device,layout_name,layer_stride,expected",
     [
-        ({}, 1),
-        ({"compress_ratio": 4}, 4),
-        ({"tokens_per_state": 2, "compress_ratio": 4}, 2),
+        ("cuda", "BLNHC", 16, "cuda_block_first"),
+        ("npu", "BLNHC", 32, "npu_layer_major"),
+        ("npu", "BLNHC", 16, "generic_slots"),
+        ("npu", "LBNHC", 32, "generic_slots"),
+        ("cuda", "LBNHC", 32, "generic_slots"),
+        ("cpu", "BLNHC", 32, "generic_slots"),
     ],
 )
-def test_compression_field_fallback(hla, fields, expected):
-    assert (
-        hla.HybridLinearAttentionLayout._tokens_per_state(KVCacheSpec(**fields))
-        == expected
-    )
-
-
-def _glm_detection_layout(hla, hf_fields):
-    specs = {
-        "mla": MLAAttentionSpec(tokens_per_state=1),
-        "indexer": MLAAttentionSpec(tokens_per_state=4),
-    }
-    config = SimpleNamespace(
-        kv_cache_tensors=[SimpleNamespace(layers=["mla", "indexer", "state"])],
-        kv_cache_groups=[
-            group(UniformTypeKVCacheSpecs(kv_cache_specs=specs), *specs),
-            group(MambaSpec(mamba_cache_mode="align"), "state"),
-        ],
-    )
-    layout = hla.HybridLinearAttentionLayout()
-    layout.kv_cache_config = config
-    layout.vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(hf_config=SimpleNamespace(**hf_fields))
-    )
-    return layout
-
-
-@pytest.mark.parametrize(
-    "fields,expected",
-    [
-        ({"architectures": ["Glm5NextForConditionalGeneration"]}, True),
-        ({"architectures": ["OtherModel", "Glm5NextForConditionalGeneration"]}, True),
-        ({"architectures": ["Glm5NextForCausalLM"]}, False),
-        ({"architectures": ["OtherHybridForConditionalGeneration"]}, False),
-        ({"architectures": ["Glm5NextForConditionalGenerationExtra"]}, False),
-        ({"architectures": []}, False),
-        ({"architectures": None}, False),
-        ({}, False),
-    ],
-)
-def test_glm_detection_uses_exact_supported_architecture(hla, fields, expected):
-    layout = _glm_detection_layout(hla, fields)
-    assert layout._has_glm53_layout(layout.kv_cache_config) is expected
-
-
-@pytest.mark.parametrize("tag", [None, "other_model", "glm5_next"])
-def test_similar_structure_and_spec_tags_do_not_override_other_architecture(hla, tag):
-    layout = _glm_detection_layout(
-        hla, {"architectures": ["OtherHybridForConditionalGeneration"]}
-    )
-    specs = layout.kv_cache_config.kv_cache_groups[0].kv_cache_spec.kv_cache_specs
-    for spec in specs.values():
-        spec.model_version = tag
-    assert not layout._has_glm53_layout(layout.kv_cache_config)
-
-
-@pytest.mark.parametrize(
-    "device,expected", [("npu", True), ("cuda", True), ("cpu", False)]
-)
-def test_glm_detection_preserves_platform_guard(hla, device, expected):
-    layout = _glm_detection_layout(
-        hla, {"architectures": ["Glm5NextForConditionalGeneration"]}
-    )
+def test_hla_selects_layout_from_descriptor_and_device(
+    hla, device, layout_name, layer_stride, expected
+):
     hla.current_platform.device_type = device
     hla.current_platform.is_cuda_alike = lambda: device == "cuda"
-    assert layout._has_glm53_layout(layout.kv_cache_config) is expected
-
-
-def test_glm_detection_requires_allocations(hla):
-    layout = _glm_detection_layout(
-        hla, {"architectures": ["Glm5NextForConditionalGeneration"]}
+    layout = hla.HybridLinearAttentionLayout()
+    layout.kv_cache_config = SimpleNamespace(
+        kv_cache_layout=layout_name,
+        kv_cache_groups=[],
+        kv_cache_tensors=[
+            SimpleNamespace(
+                layers=["a", "b"], block_stride=16, layer_stride=layer_stride
+            )
+        ],
     )
-    layout.kv_cache_config.kv_cache_tensors = []
-    assert not layout._has_glm53_layout(layout.kv_cache_config)
-
-
-def test_supported_architecture_selects_ascend_layout(hla):
-    layout = _glm_detection_layout(
-        hla, {"architectures": ["Glm5NextForConditionalGeneration"]}
-    )
-    layout._build_glm53_ascend_layout = MagicMock()
-    caches = {"mla": object()}
-    layout._build_layout(caches)
-    layout._build_glm53_ascend_layout.assert_called_once_with(caches)
-
-
-def test_supported_architecture_explicitly_rejects_cuda(hla):
-    layout = _glm_detection_layout(
-        hla, {"architectures": ["Glm5NextForConditionalGeneration"]}
-    )
-    hla.current_platform.device_type = "cuda"
-    hla.current_platform.is_cuda_alike = lambda: True
-    with pytest.raises(
-        NotImplementedError, match="CUDA KV cache layout is not supported"
-    ):
-        layout._build_layout({})
-
-
-@pytest.mark.parametrize(
-    "architecture", ["OtherHybridForConditionalGeneration", "Glm5NextForCausalLM"]
-)
-def test_other_architectures_keep_generic_cuda_path(hla, architecture):
-    layout = _glm_detection_layout(hla, {"architectures": [architecture]})
-    hla.current_platform.device_type = "cuda"
-    hla.current_platform.is_cuda_alike = lambda: True
-    layout._build_glm53_ascend_layout = MagicMock()
-    # Exercise the generic dispatch branch without requiring physical tensors.
-    layout._collect_shared_tensor_info = MagicMock(return_value=([], []))
+    # Only observe dispatch here. The generic path below exercises real slot
+    # assignment and address extraction using two different physical page sizes.
+    layout._build_cuda_blnhc_layout = MagicMock()
+    layout._build_npu_flash_next_layout = MagicMock()
+    layout._map_layers_to_slots = MagicMock()
+    layout._build_layer_anchors = MagicMock()
+    layout._finalize_layer_arrays = MagicMock()
     layout._build_layout({})
-    layout._collect_shared_tensor_info.assert_called_once()
-    layout._build_glm53_ascend_layout.assert_not_called()
+    assert layout._build_cuda_blnhc_layout.called == (expected == "cuda_block_first")
+    assert layout._build_npu_flash_next_layout.called == (expected == "npu_layer_major")
+    assert layout._finalize_layer_arrays.called == (expected == "generic_slots")
 
 
 def test_empty_rope_is_skipped_before_contiguity_checks(hla):
@@ -621,219 +548,184 @@ def test_empty_rope_is_skipped_before_contiguity_checks(hla):
     layout.num_blocks = 2
     key = FakeTensor(1000, (4, 2, 4), (8, 4, 1))
     rope = FakeTensor(2000, (4, 2, 0), (8, 4, 1))
-    rows = layout._build_glm53_ascend_row(
-        "mla",
-        {"mla": (key, rope)},
-        SimpleNamespace(size=64),
-        KVCacheSpec(page_size_bytes=32),
-    )
-    assert len(rows) == 1
-    segment = rows[0]
+    segments = layout._layer_components("mla", (key, rope), 2)
+    assert len(segments) == 1
+    segment = segments[0]
     assert (
         segment.ptr,
         segment.copy_size,
         segment.block_stride,
         segment.buffer_size,
-    ) == (
-        1000,
+    ) == (1000, 32, 32, 64)
+
+
+def test_padded_state_copies_the_full_physical_page(hla):
+    layout = hla.HybridLinearAttentionLayout()
+    layout.num_blocks = 2
+    (segment,) = layout._layer_components(
+        "gdn", FakeTensor(1000, (2, 2, 3), (16, 3, 1)), 2
+    )
+    assert (segment.copy_size, segment.block_stride, segment.buffer_size) == (
         32,
         32,
         64,
     )
 
 
-def test_padded_state_copies_only_live_bytes(hla):
+@pytest.mark.parametrize(
+    "shape,strides,error",
+    [
+        ((2, 2, 3), (16, 4, 1), "not a dense page"),
+        ((2, 2, 3), (4, 3, 1), "Overlapping KV blocks"),
+        ((3, 2, 3), (16, 3, 1), "rows do not divide"),
+    ],
+)
+def test_invalid_physical_pages_are_rejected(hla, shape, strides, error):
     layout = hla.HybridLinearAttentionLayout()
     layout.num_blocks = 2
-    rows = layout._build_glm53_ascend_row(
-        "gdn",
-        {"gdn": FakeTensor(1000, (2, 2, 3), (16, 3, 1))},
-        SimpleNamespace(size=64),
-        KVCacheSpec(page_size_bytes=32),
-    )
-    assert (rows[0].copy_size, rows[0].block_stride, rows[0].buffer_size) == (
-        12,
-        32,
-        44,
-    )
+    with pytest.raises(ValueError, match=error):
+        layout._layer_components("mla", FakeTensor(1000, shape, strides), 2)
 
 
-def test_nonempty_noncontiguous_view_is_rejected(hla):
+@pytest.fixture(params=[False, True], ids=["main-first", "small-first"])
+def glm_slot_layout(hla, request):
     layout = hla.HybridLinearAttentionLayout()
     layout.num_blocks = 2
-    with pytest.raises(ValueError, match="Non-contiguous Ascend KV block"):
-        layout._build_glm53_ascend_row(
-            "mla",
-            {"mla": FakeTensor(1000, (2, 2, 3), (16, 4, 1))},
-            SimpleNamespace(size=64),
-            KVCacheSpec(page_size_bytes=32),
-        )
-
-
-@pytest.mark.parametrize("compressed_first", [False, True])
-def test_glm_families_preserve_column_order_and_pad_rows(hla, compressed_first):
-    specs = {
-        "mla0": MLAAttentionSpec(page_size_bytes=16, tokens_per_state=1),
-        "mla1": MLAAttentionSpec(page_size_bytes=16, tokens_per_state=1),
-        "index": MLAAttentionSpec(page_size_bytes=16, tokens_per_state=4),
-    }
-    names = ["index", "mla0", "mla1"] if compressed_first else ["mla0", "index", "mla1"]
-    layout = hla.HybridLinearAttentionLayout()
-    layout.num_blocks = 2
+    main0 = SimpleNamespace(layers=["mla0", "gdn"], size=32, block_stride=16)
+    main1 = SimpleNamespace(layers=["mla1", "tail"], size=32, block_stride=16)
+    # The index page has four allocated rows (two live scheduler blocks).
+    small0 = SimpleNamespace(layers=["index"], size=32, block_stride=8)
     layout.kv_cache_config = SimpleNamespace(
         kv_cache_groups=[
-            group(UniformTypeKVCacheSpecs(kv_cache_specs=specs), *names),
-            group(KVCacheSpec(page_size_bytes=16, prefix_cacheable=False), "tail"),
-            group(MambaSpec(page_size_bytes=16), "gdn"),
+            group(MLAAttentionSpec(), "mla0", "index", "mla1"),
+            group(KVCacheSpec(prefix_cacheable=False), "tail"),
+            group(MambaSpec(), "gdn"),
         ],
-        kv_cache_tensors=[
-            SimpleNamespace(layers=[name], size=32, block_stride=16)
-            for name in [*names, "tail", "gdn"]
-        ],
+        kv_cache_tensors=(
+            [small0, main0, main1] if request.param else [main0, small0, main1]
+        ),
     )
-
-    def tensor(ptr):
-        return FakeTensor(ptr, (2, 2), (8, 1))
-
-    layout._build_glm53_ascend_layout(
+    layout._build_layout(
         {
-            "mla0": tensor(1000),
-            "mla1": tensor(3000),
-            "index": tensor(2000),
-            "gdn": (tensor(5000), tensor(5004)),
+            "mla0": FakeTensor(1000, (2, 8), (8, 1)),
+            "mla1": FakeTensor(3000, (2, 8), (8, 1)),
+            "index": FakeTensor(2000, (4, 4), (4, 1)),
+            "gdn": (FakeTensor(1000, (2, 2), (8, 1)), FakeTensor(1004, (2, 2), (8, 1))),
+            "tail": FakeTensor(3000, (2, 8), (8, 1)),
         }
     )
-    first = [2000, 1000] if compressed_first else [1000, 2000]
-    second = [0, 3000] if compressed_first else [3000, 0]
-    assert layout.base_ptrs.tolist() == [*first, 5000, 5004, *second, 0, 0]
-    assert layout.row_tensor_size_lists == [[4, 4, 4, 4], [4, 4, 4, 4]]
-    assert layout.row_shard_sizes == [16, 16]
-    assert set(layout.group_layouts) == {0, 2}
-    assert layout.preload_all_rows and layout.save_after_forward
-    assert layout.layer_name_to_row["mla1"] == 1
-    assert "tail" not in layout.layer_name_to_row
-    addresses = layout._extract_group_addrs([1, 1], [0, 2])
-    assert addresses[0].tolist() == [
-        first[0] + 16,
-        first[1] + 16,
-        0,
-        0,
-        *[value + 16 if value else 0 for value in second],
-        0,
-        0,
+    return layout, request.param
+
+
+def test_glm_slots_use_descriptor_order_and_skip_null_columns(glm_slot_layout):
+    layout, small_first = glm_slot_layout
+    pages = [8, 16] if small_first else [16, 8]
+    assert layout.direct_store_config() == (pages * 2, 48, 48)
+    assert layout.layer_name_to_slot == {
+        "mla0": 0,
+        "gdn": 0,
+        "mla1": 1,
+        "tail": 1,
+        "index": 0,
+    }
+    assert layout.direct_group_bytes == {0: 40, 2: 16}
+    assert layout.layer_column_bytes["gdn"] == 16
+    assert "tail" not in layout.layer_anchors
+    first = [2008, 1016] if small_first else [1016, 2008]
+    second = [0, 3016] if small_first else [3016, 0]
+    state = [0, 1016] if small_first else [1016, 0]
+    assert layout.extract_layer_addrs("mla0", [1]).tolist() == [first]
+    assert layout.extract_layer_addrs("mla1", [1]).tolist() == [second]
+    assert layout.extract_layer_addrs("gdn", [1]).tolist() == [state]
+    assert layout.extract_block_addrs([1, 1], [0, 2]).tolist() == [
+        first + second,
+        state + [0, 0],
     ]
-    assert addresses[1].tolist() == [0, 0, 5016, 5020, 0, 0, 0, 0]
-    np.testing.assert_array_equal(
-        layout._extract_group_addrs([1, 1], [0, 2], layout.row_slices[1]),
-        addresses[:, 4:],
-    )
 
 
-def test_group_address_validation_and_empty_batch(hla):
-    layout = hla.HybridLinearAttentionLayout()
-    layout.base_ptrs = np.array([1000], dtype=np.uint64)
-    layout.group_layouts = {0: (layout.base_ptrs, np.array([16], dtype=np.uint64))}
+def test_group_address_validation_and_empty_batch(glm_slot_layout):
+    layout, _ = glm_slot_layout
     with pytest.raises(ValueError, match="lengths differ"):
-        layout._extract_group_addrs([1], [])
-    with pytest.raises(ValueError, match="No hybrid physical layout"):
-        layout._extract_group_addrs([1], [5])
-    empty = layout._extract_group_addrs([], [])
-    assert empty.shape == (0, 1)
+        layout.extract_block_addrs([1], [])
+    assert layout.extract_block_addrs([1], [5]).tolist() == [[0, 0, 0, 0]]
+    empty = layout.extract_block_addrs([], [])
+    assert empty.shape == (0, 4)
     assert empty.flags.c_contiguous
 
 
-@pytest.fixture
-def save_connector(hla):
-    connector = hla.UCMHybridLinearAttentionLayerWiseConnector()
-    connector._metadata_factory = hla.UCMConnectorMetadata
-    specs = {
-        "attn0": FullAttentionSpec(),
-        "state2": MambaSpec(),
-        "attn3": FullAttentionSpec(),
-        "index4": MLAAttentionSpec(tokens_per_state=4),
-        "state9": MambaSpec(),
-        "attn8": FullAttentionSpec(),
-        "tail100": KVCacheSpec(prefix_cacheable=False),
-    }
-    connector._kv_cache_config = SimpleNamespace(
-        kv_cache_groups=[group(spec, name) for name, spec in specs.items()]
-    )
-    connector.kv_cache_layout = SimpleNamespace(save_after_forward=False)
-    connector.layer_name_to_id = {
-        "attn0": 0,
-        "state2": 2,
-        "attn3": 3,
-        "index4": 4,
-        "state9": 9,
-        "attn8": 8,
-        "tail100": 100,
-    }
-    connector.layer_name_to_row = {
-        "attn0": 0,
-        "state2": 0,
-        "attn3": 1,
-        "index4": 1,
-        "state9": 2,
-        "attn8": 3,
-        "tail100": 0,
-    }
-    connector.row_ids = [0, 1, 2, 3]
-    connector.commit_row_id = 3
-    return connector
+@pytest.mark.parametrize("callbacks", [[], ["attn0"], ["attn0", "index0", "attn1"]])
+def test_layerwise_save_backfills_missing_hooks_and_defers_commit(
+    hla, monkeypatch, callbacks
+):
+    worker = hla.UCMHybridLinearAttentionLayerWiseConnector()
+    worker.layer_order = ["attn0", "index0", "attn1"]
+    worker.layer_pos = {name: i for i, name in enumerate(worker.layer_order)}
+    worker.layer_to_group = {name: 0 for name in worker.layer_order}
+    worker.layer_to_slot = {"attn0": 0, "index0": 0, "attn1": 1}
+    worker._max_slot = 1
+    worker._group_commit_layer = {0: "attn1"}
+    worker._deferred_dump_layers = {"attn1"}
+    worker._dump_tasks = []
+    worker._dumped_layers = set()
+    worker._dumped_group_slots = set()
+    worker._submitted_group_slots = set()
+    worker._waited_group_slots = set()
+    worker._connector_metadata = hla.UCMConnectorMetadata()
+    worker._dump_plan = ([b"a"], [5], [0], {"req"}, {"req": {b"a"}})
+    worker._ensure_dump_plan = lambda: worker._dump_plan
+    worker.is_save = worker.need_load = worker.enable_event_sync = False
+    worker._save_bytes_total = 0
+    worker._save_started_at = None
+    worker._load_bytes_total = 0
+    worker._load_bytes_recorded = False
+    worker._add_pd_save_wait = MagicMock()
+    worker._get_event_handle = lambda: 0
+    worker.store = object()
+    layout = worker.kv_cache_layout = hla.HybridLinearAttentionLayout()
+    layout.group_pairs = {0: {0, 1}}
+    layout.width = 1
+    layout.layer_column_bytes = {name: 16 for name in worker.layer_order}
+    layout.extract_layer_addrs = lambda name, ids: np.array([[5]], dtype=np.uint64)
 
-
-def test_row_saves_wait_for_last_component_and_exclude_commit(save_connector):
-    # index4 cannot be a callback; tail100 must not delay row 0.
-    # state9 has no subsequent callback, so row 2 stays for post-forward.
-    assert save_connector._plan_row_saves() == {"attn3": [0], "attn8": [1]}
-
-
-def test_no_attention_callback_leaves_rows_for_post_forward(save_connector):
-    save_connector._kv_cache_config.kv_cache_groups = [
-        group(MambaSpec(), name) for name in save_connector.layer_name_to_row
-    ]
-    assert save_connector._plan_row_saves() == {}
-
-
-def test_glm_saves_are_all_deferred(save_connector):
-    save_connector.kv_cache_layout.save_after_forward = True
-    assert save_connector._plan_row_saves() == {}
-
-
-@pytest.mark.parametrize("already_saved", [set(), {0, 1}])
-def test_post_forward_backfills_rows_before_commit(save_connector, already_saved):
-    connector = save_connector
     events = []
-    metadata = connector._metadata_factory(request_meta={})
-    connector._connector_metadata = metadata
-    connector._get_connector_metadata = lambda: metadata
-    connector._dumped_row_ids = set(already_saved)
-    connector.dump_tasks = {}
-    connector._dump_transfer_data = (None, None, None, {"req"})
-    connector._layerwise_save_bytes = 0
-    connector.is_save = True
-    connector.enable_event_sync = False
-    connector._rank_consistency = SimpleNamespace(
-        finish_dump=lambda requests: events.append(("finish", requests))
+    clock = [1.0]
+    monkeypatch.setattr(time, "perf_counter", lambda: clock[0])
+
+    def submit(store, requests, keys, slots, ptrs, handle):
+        events.append(("submit", slots[0]))
+        clock[0] += 0.125
+        return slots[0]
+
+    def wait(slot):
+        events.append(("wait", slot))
+        clock[0] += 0.25
+
+    worker._rank_consistency = SimpleNamespace(
+        submit_dump=submit,
+        wait_dump=wait,
+        finish_dump=lambda reqs: events.append(("finish", reqs)),
     )
-
-    def submit(row, meta):
-        assert meta is metadata
-        events.append(("submit", row))
-        connector._dumped_row_ids.add(row)
-
-    connector._submit_dump_row = submit
-    connector._wait_dump_rows = lambda rows: events.append(("wait", rows))
-    connector.wait_for_save()
+    for name in callbacks:
+        worker.save_kv_layer(name, None, None)
+    assert events == ([("submit", 0)] if callbacks else [])
+    if callbacks:
+        clock[0] += 1.0  # model forward between the first save and the commit
+    worker.wait_for_save()
     assert events == [
-        *(("submit", row) for row in [0, 1, 2] if row not in already_saved),
-        ("wait", [0, 1, 2]),
-        ("submit", 3),
-        ("wait", [3]),
+        ("submit", 0),
+        ("submit", 1),
+        ("wait", 0),
+        ("wait", 1),
         ("finish", {"req"}),
     ]
-    assert connector._dump_transfer_data is None
-    assert not connector.is_save
+    assert worker._dump_plan is None and not worker.is_save
+    worker._add_pd_save_wait.assert_called_once_with({"req": {b"a"}}, 0.5)
+    hla.ucmmetrics.update_stats.assert_called_once_with(
+        {
+            "save_bytes_total": 32,
+            "save_duration": 1750.0 if callbacks else 750.0,
+        }
+    )
 
 
 @pytest.mark.parametrize("is_mla", [False, True])
@@ -846,7 +738,8 @@ def test_rank_scoping_keeps_keys_blocks_and_groups_paired(hla, is_mla, rank, is_
     connector.is_mla = is_mla
     connector.request_hasher = lambda key: b"rank1:" + key
     result = connector._scope_blocks([b"mla", b"gdn"], [11, 22], [0, 2], 1, is_dump)
-    selected = [1] if is_mla and rank == 1 and is_dump else [0, 1]
+    # A single shared block belongs to the last proportional TP slice.
+    selected = [1] if is_mla and rank == 0 and is_dump else [0, 1]
     expected_keys = [b"mla", b"gdn"]
     expected_scoped = [
         b"mla" if is_mla or rank == 0 else b"rank1:mla",
@@ -856,6 +749,57 @@ def test_rank_scoping_keeps_keys_blocks_and_groups_paired(hla, is_mla, rank, is_
         [values[index] for index in selected]
         for values in [expected_keys, expected_scoped, [11, 22], [0, 2]]
     )
+
+
+@pytest.mark.parametrize(
+    "tp,pcp,mla,full_owners,state_owners",
+    [
+        (4, 1, True, 1, 4),
+        (8, 2, True, 1, 8),
+        (1, 4, True, 1, 4),
+        (4, 2, False, 4, 4),
+        (8, 1, False, 8, 8),
+        (1, 4, False, 1, 4),
+    ],
+)
+def test_scheduler_logical_bytes_use_group_layout_and_distinct_owners(
+    hla, tp, pcp, mla, full_owners, state_owners
+):
+    connector = hla.UCMHybridLinearAttentionConnector()
+    connector.tp_size, connector.pcp_world_size, connector.is_mla = tp, pcp, mla
+    connector._vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1)
+    )
+    connector._state_group_ids = {1}
+    connector._logical_group_bytes = {}
+    connector._distinct_attention_shards = lambda: full_owners
+    published = {0: 64}
+    read = connector._read_logical_block_size = MagicMock(
+        side_effect=lambda *, group: published.get(group)
+    )
+    request = hla.HLARequestDispatchMeta(
+        load_block_ids=([b"fa", b"state", b"state"], [1, 2, 3]),
+        load_group_ids=[0, 1, 1],
+        dump_group_ids=[0],
+        dump_block_ids=([b"fa2"], [4]),
+    )
+    metadata = hla.UCMConnectorMetadata({"r1": request, "r2": request})
+    # A missing group suppresses the whole load direction and is read only once.
+    assert connector.estimate_metadata_logical_bytes(metadata) == (0, 128 * full_owners)
+    read.reset_mock()
+    assert connector.estimate_metadata_logical_bytes(metadata) == (0, 128 * full_owners)
+    read.assert_not_called()
+
+    # A fresh scheduler sees both groups published during worker registration.
+    connector._logical_group_bytes = {}
+    published[1] = 16
+    expected = (128 * full_owners + 32 * state_owners, 128 * full_owners)
+    assert connector.estimate_metadata_logical_bytes(metadata) == expected
+    read.reset_mock()
+    assert connector.estimate_metadata_logical_bytes(metadata) == expected
+    read.assert_not_called()
+    connector._vllm_config.parallel_config.pipeline_parallel_size = 2
+    assert connector.estimate_metadata_logical_bytes(metadata) == (0, 0)
 
 
 def test_null_filter_keeps_group_pairing(hla):
@@ -1080,80 +1024,75 @@ def test_dump_writes_state_only_when_step_ends_on_lcm_boundary(
     assert seq_lens == expected
 
 
-@pytest.mark.parametrize("row_count", [2, 3])
-def test_glm_preload_waits_all_state_rows_before_returning(
-    hla, state_connector, row_count
+@pytest.mark.parametrize("slots", [2, 3])
+def test_full_graph_preload_restores_state_and_records_step_once(
+    hla, state_connector, monkeypatch, slots
 ):
     dispatch = state_connector._generate_hla_dispatch_meta(
         _restore_request_meta(hla), 1, ([], []), request_id="req"
     )
     metadata = hla.UCMConnectorMetadata(request_meta={"req": dispatch})
-    connector = hla.UCMHybridLinearAttentionLayerWiseConnector()
-    connector._get_connector_metadata = lambda: metadata
-    connector.tp_rank = 0
-    connector.tp_size = 1
-    connector.is_mla = True
-    connector._scope_blocks = state_connector._scope_blocks
-    state_connector.tp_rank = 0
-    state_connector.tp_size = 1
-    connector.row_ids = list(range(row_count))
-    connector._load_prefetch_rows = 0
-    connector._row_shard_size = 16
-    connector.load_tasks = defaultdict(dict)
-    connector.request_data = []
-    connector._failure_req_ids = set()
-    connector._submitted_load_rows = set()
-    connector._dumped_row_ids = set()
-    connector._load_block_counts = {}
-    connector._invalid_block_ids = set()
-    connector._connector_worker_meta = SimpleNamespace(mark_failed=MagicMock())
-    connector.store = object()
-    events = []
-    memory = {
-        row: {22: b"old-checkpoint", 23: b"old-running", 99: b"scratch"}
-        for row in connector.row_ids
-    }
-
-    def addresses(blocks, row, group_ids):
-        assert blocks == [11, 12, 22, 23]
-        assert group_ids == [0, 0, 1, 1]
-        return np.array([[block] for block in blocks], dtype=np.uint64)
-
-    connector.kv_cache_layout = SimpleNamespace(
-        preload_all_rows=True, extract_block_addrs_for_row=addresses
+    worker = hla.UCMHybridLinearAttentionLayerWiseConnector()
+    worker._get_connector_metadata = lambda: metadata
+    worker._vllm_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(cudagraph_mode=_FakeCUDAGraphMode("FULL"))
     )
-    connector.device = SimpleNamespace(synchronize=lambda: events.append(("sync",)))
+    worker.tp_rank, worker.tp_size, worker.is_mla = 0, 1, True
+    worker._state_group_ids = {1}
+    worker.layer_to_group = {
+        f"{group}.{slot}": group for slot in range(slots) for group in (0, 1)
+    }
+    worker.layer_order = list(worker.layer_to_group)
+    worker.layer_to_slot = {name: int(name[-1]) for name in worker.layer_order}
+    worker.load_tasks = defaultdict(dict)
+    worker.request_data = []
+    worker._load_bytes_by_pair = defaultdict(int)
+    worker._load_bytes_total = 0
+    worker._load_bytes_recorded = worker.need_load = False
+    worker._ple_load_ids = {}
+    worker._submitted_group_slots, worker._waited_group_slots = set(), set()
+    worker._submitted_positions, worker._failure_req_ids = set(), set()
+    worker._reset_transfer_state = lambda: None
+    worker.store = object()
+    layout = worker.kv_cache_layout = hla.HybridLinearAttentionLayout()
+    layout.layer_column_bytes = {name: 16 for name in worker.layer_order}
+    layout.extract_layer_addrs = lambda name, blocks: np.array(blocks).reshape(-1, 1)
 
-    def submit(store, requests, keys, shards, ptrs):
-        assert store is connector.store
-        assert requests == {"req": dispatch.load_block_ids[0]}
-        row = shards[0]
-        assert shards == [row] * len(keys)
-        events.append(("submit", row))
-        return SimpleNamespace(row=row, keys=list(keys), blocks=ptrs[:, 0].tolist())
+    memory = {slot: {22: b"old", 23: b"old", 99: b"scratch"} for slot in range(slots)}
+    events = []
+    clock = [5.0]
+    monkeypatch.setattr(time, "perf_counter", lambda: clock[0])
+    worker.device = SimpleNamespace(synchronize=lambda: events.append("sync"))
+
+    def submit(store, requests, keys, shards, ptrs, *, distribute_backend_load):
+        events.append("submit")
+        clock[0] += 0.25
+        return shards[0], keys, ptrs[:, 0], distribute_backend_load
 
     def wait(task):
-        events.append(("wait", task.row))
-        # Fake the external DMA: pre-existing destination contents are
-        # replaced only when this row's load is completed.
-        for key, block in zip(task.keys, task.blocks):
-            if block in memory[task.row]:
-                memory[task.row][block] = key
+        events.append("wait")
+        clock[0] += 0.25
+        slot, keys, blocks, shared = task
+        if not shared:
+            for key, block in zip(keys, blocks):
+                memory[slot][block] = key
 
-    connector._rank_consistency = SimpleNamespace(submit_load=submit, wait_load=wait)
-    connector.start_load_kv(SimpleNamespace())
-    assert events == [
-        ("sync",),
-        *(("submit", row) for row in connector.row_ids),
-        *(("wait", row) for row in connector.row_ids),
-    ]
-    assert not connector.load_tasks
-    assert connector._layerwise_load_bytes == row_count * 4 * 16
-    assert connector._layerwise_load_bytes_recorded
-    # A consumer proceeding after start_load_kv sees both restored slots
-    # for every row, while the unused speculative tail remains untouched.
-    for values in memory.values():
-        assert values == {22: b"checkpoint", 23: b"checkpoint", 99: b"scratch"}
+    worker._rank_consistency = SimpleNamespace(submit_load=submit, wait_load=wait)
+    worker.start_load_kv(None)
+    assert events == ["sync"] + ["submit"] * (2 * slots) + ["wait"] * (2 * slots)
+    assert not worker.load_tasks
+    for state in memory.values():
+        assert state == {22: b"checkpoint", 23: b"checkpoint", 99: b"scratch"}
+    clock[0] += 10
+    worker._record_load_bytes()
+    hla.ucmmetrics.update_stats.assert_called_once_with(
+        {
+            "load_bytes_total": slots * 4 * 16,
+            "load_duration": 1000.0 * slots,
+            "load_requests_num": 1,
+            "load_blocks_num": 4,
+        }
+    )
 
 
 def test_npu_flash_next_whole_store_columns(hla):
@@ -1241,6 +1180,9 @@ def _layerwise_start_load_fixture(hla, cudagraph_mode: str):
     connector = hla.UCMHybridLinearAttentionLayerWiseConnector()
     connector.need_load = True
     connector.layer_order = ["l0", "l1", "l2", "l3"]
+    connector.request_data = []
+    connector.layer_to_group = {name: 0 for name in connector.layer_order}
+    connector.layer_to_slot = {name: i for i, name in enumerate(connector.layer_order)}
     connector._vllm_config = SimpleNamespace(
         compilation_config=SimpleNamespace(
             cudagraph_mode=_FakeCUDAGraphMode(cudagraph_mode)

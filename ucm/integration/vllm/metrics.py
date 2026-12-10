@@ -45,6 +45,16 @@ except ImportError:
 
 logger = init_logger(__name__)
 
+_WORKER_LOAD_SAVE_METRICS = frozenset(
+    {
+        "load_requests_num",
+        "load_blocks_num",
+        "load_duration",
+        "pending_load_tasks",
+        "pending_dump_tasks",
+    }
+)
+
 
 @dataclass
 class UCMConnectorStats(KVConnectorStats):
@@ -64,6 +74,8 @@ class UCMConnectorStats(KVConnectorStats):
         histogram_stats: dict[str, Any],
         worker_rank: int | str | None,
         metric_definitions: list[MetricDefinition],
+        *,
+        local_worker_rank: int | None = None,
     ) -> "UCMConnectorStats":
         stats = cls(worker_rank=worker_rank)
         rank = stats._rank_key()
@@ -90,6 +102,16 @@ class UCMConnectorStats(KVConnectorStats):
             resolved = split_dynamic_metric_name(metric_name, dynamic_bases)
             return resolved[0] if resolved is not None else None
 
+        def _owner(metric_name: str) -> str:
+            if metric_name in PD_SCHEDULER_METRICS:
+                return "scheduler"
+            if (
+                metric_name in _WORKER_LOAD_SAVE_METRICS
+                and local_worker_rank is not None
+            ):
+                return str(local_worker_rank)
+            return rank
+
         for metric_name, value in counter_stats.items():
             definition = _resolve(metric_name)
             if definition is None or definition.metric_type != "counter":
@@ -97,7 +119,8 @@ class UCMConnectorStats(KVConnectorStats):
             value_float = stats._finite(value)
             if value_float is None:
                 continue
-            stats.data["counters_by_rank"].setdefault(rank, {})[
+            owner = _owner(metric_name)
+            stats.data["counters_by_rank"].setdefault(owner, {})[
                 metric_name
             ] = value_float
 
@@ -108,9 +131,7 @@ class UCMConnectorStats(KVConnectorStats):
             value_float = stats._finite(value)
             if value_float is None:
                 continue
-            # In UniProc a worker can drain this scheduler-owned gauge. Keep
-            # its current value on one series even when the next drainer changes.
-            owner = "scheduler" if metric_name in PD_SCHEDULER_METRICS else rank
+            owner = _owner(metric_name)
             stats.data["gauges_by_rank"].setdefault(owner, {})[
                 metric_name
             ] = value_float
@@ -122,7 +143,7 @@ class UCMConnectorStats(KVConnectorStats):
             histogram = _histogram_snapshot(value)
             if histogram is None:
                 continue
-            owner = "scheduler" if metric_name in PD_SCHEDULER_METRICS else rank
+            owner = _owner(metric_name)
             stats.data["histograms_by_rank"].setdefault(owner, {})[
                 metric_name
             ] = histogram
@@ -170,10 +191,16 @@ class UCMConnectorStats(KVConnectorStats):
         if other.is_empty():
             return self
 
-        for section in ("counters_by_rank", "gauges_by_rank"):
-            target = self.data.setdefault(section, {})
-            for rank, rank_data in other.data.get(section, {}).items():
-                target.setdefault(str(rank), {}).update(rank_data)
+        # Multiple drains can contribute deltas to the same scheduler series.
+        counters = self.data.setdefault("counters_by_rank", {})
+        for rank, rank_data in other.data.get("counters_by_rank", {}).items():
+            totals = counters.setdefault(str(rank), {})
+            for name, delta in rank_data.items():
+                totals[name] = totals.get(name, 0.0) + delta
+
+        gauges = self.data.setdefault("gauges_by_rank", {})
+        for rank, rank_data in other.data.get("gauges_by_rank", {}).items():
+            gauges.setdefault(str(rank), {}).update(rank_data)
 
         histograms_by_rank = self.data.setdefault("histograms_by_rank", {})
         other_histograms = other.data.get("histograms_by_rank", {})

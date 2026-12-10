@@ -15,11 +15,11 @@ Prefill（P）计算提示词的 KV 缓存，Decode（D）用它继续生成 tok
 
 如使用自有 proxy，在发给 UCM P 的 `kv_transfer_params` 中同时设置 `do_remote_decode=true` 和 `ucm_pd_relay=true`。发给 D 时设置 `do_remote_prefill=true`，并从本次 P 响应复制 `pd_prefill_done_unix_ns`。重算时使用新 P 响应，批量输入或多输出时省略时间戳。
 
-1. UCM 组在 P 和 D 安装同一版 UCM，开启 `enable_metrics` 和 `vllm_connector` 导出，保留 vLLM stats。自定义白名单应包含 `pd_*`、Store task 耗时和完成字节指标。[指标配置示例](../../examples/metrics/metrics_configs.yaml)
+1. UCM 组在 P 和 D 安装同一版 UCM，开启 `enable_metrics` 和 `vllm_connector` 导出，保留 vLLM stats。使用自定义白名单时，除 P/D 和 Store task 指标外，还需启用逻辑字节、前缀命中分类、worker 加载和任务积压指标。白名单中的 `load_requests_num`、`load_blocks_num` 在 `/metrics` 导出为带 `_total` 后缀的 Counter。[指标配置示例](../../examples/metrics/metrics_configs.yaml)
 2. Mooncake 组使用 `MooncakeConnectorV1` pull 和 Classic Transfer Engine 0.3.14，在 D worker 上开启下节的原生指标出口。两组分别启动 proxy，UCM 组加 `--ucm-pd` 或 `--ucm-config`，Mooncake 组使用默认模式。独立安装 proxy 时需安装 `prometheus-client`。
 3. 将 Prometheus 抓取示例中的主机名改成实际地址。对两组部署分别抓取 proxy、P 和 D 的 vLLM API，角色分别标记为 `proxy`、`p`、`d`。同一份引擎 registry 只配置一个抓取目标，以免重复累计 token 和等待人数。Mooncake 另抓每个 D worker 的独立 TE 端点，标记 `pd_role=d-te`。按 UCM D 生效的模式填写 `pd_backend=ucm-sync` 或 `ucm-async`。在 Grafana 导入大盘，选择 Prometheus 数据源与对应测试 job。[Prometheus 抓取配置](../../examples/metrics/prometheus_pd.yaml) · [Grafana 大盘](../../examples/metrics/grafana_pd.json)
 
-大盘保留 28 个独立指标面板。点击任一面板标题旁的链接图标，打开该指标的说明页，可以看到原面板名、采集端、统计口径，以及每个查询使用的 Prometheus 序列。在说明页点击标题旁的「查看原图」回到该指标。即使当前没有流量，也可以打开说明。
+大盘共有 53 个指标面板，每个面板都配有一张中文说明卡。点击面板标题旁的链接图标，可以查看采集端、统计口径和查询使用的 Prometheus 序列。点击说明卡标题旁的「查看原图」可回到对应面板。即使当前没有流量，也可以打开说明。
 
 对比两种后端时，先选相同负载的 job 和时段，查看逻辑请求完成速率、流式 TTFT P95，再查看 P HTTP、P 回包到发 D、发 D 到首 token。分段 P95 不可相加。同一后端勾选多个 job 时会合并样本。趋势图的每个点取滚动窗口；统计卡和横条取值的时间范围见各自的指标说明。
 
@@ -31,10 +31,37 @@ Prefill（P）计算提示词的 KV 缓存，Decode（D）用它继续生成 tok
 | 请求负载和结局 | proxy 的 `pd_proxy_requests_total` 按逻辑请求计数。观察完成 QPS 和失败占比，同时看有多少请求在重试或重算后成功。每个请求只记一个结局，重算优先于重试。 |
 | P、D 的 prompt token 来源 | P 和 D 各有一张图，每根堆叠横条对应一个后端。横条显示所选结束时刻的滚动窗口里，`vllm:prompt_tokens_by_source_total` 的本地计算、本地缓存命中、外部 KV 三类占比。没有 prompt token 的窗口留空。 |
 | P、D 调度排队 | 用当前等待请求数发现积压，用从入队到首次调度的 P95 看已完成观测的等待时间。D 的首次调度等待可能包含 KV 等待，因此与交接耗时有重叠。P95 根据引擎提供的桶插值，样本很少时优先查看旁边的均值。 |
-| UCM 的请求交接 | 三张卡分别显示 `ucm:pd_kv_handoff_seconds` 的 P50、P95、P99；下方独立显示有效样本数和未计时原因。全 HBM 命中计入 `no_external_load`。缺失 P 时间戳、时钟顺序异常、失败及取消分别计数。UniProc 部署中 scheduler 与 worker 共用缓冲区，查询应汇总全部 `worker_rank`。 |
+| D 的 token 间延迟（53） | ITL 测量首 token 之后，同一请求相邻两次引擎输出的时间间隔。P50、P95 和 P99 以毫秒显示。P50 稳定而 P99 升高时，可对照面板 48 查看长间隔是否集中在 KV 加载高峰。 |
+| P/D token 吞吐（54） | P 统计每秒处理的 prompt token，包含缓存命中部分。D 统计每秒生成的 token。在相同输入、输出长度分布下比较两条曲线，再用面板 27 的来源占比判断 P 实际计算了多少。 |
+| KV Cache 水位与抢占（55） | 分 P、D 查看各引擎的平均 KV Cache 使用率，以及该侧每秒发生的抢占次数。高水位若伴随持续抢占，可进一步查看该侧的等待人数。平均水位会掩盖个别实例已满的情况。 |
+| P/D 运行中请求数（56） | 分别汇总各侧引擎当前处于运行状态的请求数。结合面板 54 的 tok/s，可区分吞吐增加时并发是否也在增加。 |
+| D 异步 KV 加载阶段（57） | `waiting_to_start` 表示需要异步加载、尚未开始，`in_progress` 表示已经开始、尚未收到完成通知，`completed_waiting` 表示 KV 已就绪、请求还未运行。最后一段持续积压而加载延迟平稳时，优先看 D 的调度容量。此图依赖 D 端 KV consumer 导出 `vllm:num_requests_kv_fetch_by_stage`；vLLM 0.18 原生版本缺少该指标，面板会留空。同步加载也应结合面板 38 解读。 |
+| P 输入与 D 实际输出长度（58、63） | 面板 58 用滚动窗口的 P50、P95 看负载何时发生变化。面板 63 用所选时段的完整分桶查看累积分布。例如 P 端上限 2048 的占比是 80%，表示约八成输入不超过 2048 token。D 端按引擎实际生成长度统计，两端分别以本角色结束的请求为样本。 |
+| 各副本排队与 KV 水位（59、60） | 按相同的 `job`、`pd_backend`、`pd_role`、`instance` 和 `engine` 对照两图，可定位哪一个引擎同时出现排队和高水位。只抓取每份独立 registry 一次；若旧 exporter 缺少 `engine` 标签，读数精度限于它实际暴露的实例。 |
+| UCM 的请求交接 | 三张卡分别显示 `ucm:pd_kv_handoff_seconds` 的 P50、P95、P99；下方独立显示有效样本数和未计时原因。全 HBM 命中计入 `no_external_load`。缺失 P 时间戳、时钟顺序异常、失败及取消分别计数。UniProc 部署中 scheduler 与 worker 共用缓冲区，这五张交接图汇总全部 `worker_rank`。 |
+| D 本机 KV 加载耗时（38） | D scheduler 用本机单调时钟从派发加载计到收齐 worker 的回报。至少一个 rank 实际加载且请求加载成功时计一次。缺失 P 时间戳或跨机时钟倒挂时，仍可读取 P50、P95 和均值，单位为秒。 |
+| P 等待保存 KV 的耗时（39） | 每个调度步取各 rank 实际阻塞时间的最大值，再跨步累加，P scheduler 在请求结束时记录一次。P95 和均值以秒显示。异步保存已完成、释放时无需等待的请求可产生 0 秒样本。 |
+| D 正在加载 KV 的请求数（40） | 按后端汇总 D scheduler 已派发加载、尚未收齐回报的请求。与等待共享 KV 可见的请求数一起看，可分辨积压出现在派发前还是派发后。 |
+| Worker 异步任务积压（41） | 分别查看 D 待完成的 load 和 P 待完成的 dump。每个采样点的总数表示各 worker 的队列积压，最大值表示当时积压最多的单个 worker。压测结束后可据此观察这两类队列是否排空。 |
+| Scheduler 逻辑 KV 吞吐（42） | P 保存与 D 加载的曲线按调度派发的唯一逻辑字节换算为 MiB/s。共享和复制的 KV 只算一份，独立分片分别计入。结合面板 11 的实际完成吞吐，可对照调度派发量与 Store 搬运量。 |
+| D 前缀查询命中占比（43） | 分母是窗口内已归类的请求速率之和，每个请求只计一次。有外部命中且与 HBM 合计覆盖全部可复用的对齐前缀时计全命中，只覆盖一部分时计部分命中。外部命中为零时计 miss，包括提示词全部命中 HBM 的请求。推迟调度后的重查不重复计数。 |
+| D worker 的 KV 加载耗时（44） | 各 rank 的计时单位为毫秒。同步加载按步计时，异步加载从提交计到完成，HLA 分层加载覆盖首层提交到末个所需层完成。面板合并各 rank 的样本后计算 P50、P95 和均值。要看单个请求等齐所有 rank 的耗时，读面板 38。 |
+| D worker 加载速率与每次加载块数（45） | 左轴是各 rank 成功加载的请求次数之和（req/s），同一请求由多个 TP rank 加载时会分别计数。右轴是所有 rank 的加载块速率之和除以加载请求速率之和（块/次）。对比业务请求速率时看 proxy 面板。 |
 | UCM 慢在哪一段 | P 的 Store 写入与 D 的 Store 读取按成功 task 计时，完成字节按实际 KV 数据列累计。D 可见性等待从首次查询到外部 KV 命中满足调度条件。写入、等待和读取可以重叠。 |
 | UCM Store 的工作量 | P 的 dump 和 D 的 load 分开画。成功 task/s 来自各自时延直方图的 `_count`，平均 payload 来自同窗成功字节增量除以 task 数。对标准 Store 布局，这一比值表示每个成功任务平均实际搬运的字节数。一个 Store task 可以覆盖多个请求或层。 |
 | Mooncake D 实际读了多少、花了多久 | TE 面板展示成功 read task 的耗时、完成字节速率，以及终态任务、失败和超时。一次 KV 拉取可以拆为多个并行 task。请求级比较使用两组共用的 proxy 面板。 |
+
+展开「P/D 联合诊断 · 瓶颈归因与干扰分析」可在同一时间轴上对照 proxy、引擎与传输指标。比较不同并发轮次时，应保持输入输出长度分布、缓存命中条件和并行配置一致。
+
+| 联合诊断面板 | 如何读数 |
+| --- | --- |
+| TTFT 均值构成与 UCM 占比（47） | 比较正常成功、未重试或重算的单序列请求在 P HTTP、P 回包到发 D、发 D 到首 token 三段的均值。最后一段只统计收到有效流式输出的请求，三段也未覆盖发 P 前的开销。右轴用 UCM 可见性等待和本机加载的均值之和除以 D 首 token 段均值，仅在窗口内有外部加载等所需样本时出值。采样请求可能不同，两个内部计时区间也可能略有重叠，因此读数可超过 100%。 |
+| D 加载带宽与解码 ITL（48） | 对照 D 的 ITL P95（毫秒）和成功读取的 MiB/s。UCM 取 D Store 完成量，Mooncake 取 D worker 的 TE 完成量。带宽峰值与 ITL 尖刺重合时，可在相同解码并发下改变外部加载量，检验是否存在搬运干扰。 |
+| P 落盘反压与 Prefill HTTP（49） | 若 P HTTP P95 抬升，先看 P 单卡最大落盘积压，再看请求实际等待保存的 P95。积压与阻塞同时上升提示落盘可能拖慢请求释放。若阻塞接近零，可转查 P 排队和计算耗时。 |
+| D 加载并发、积压与慢尾（50） | 逐轮提高负载，观察活跃加载请求数、单卡最大积压与本机加载 P95 从何时开始一起上升。若多卡就绪时间差也拉大，可继续按 worker rank 排查单卡队列和耗时。就绪差只对有有效交接样本且至少两卡实际加载的请求出值。 |
+| Store/逻辑 KV 放大比与有效带宽（51） | 左轴分别用 D 读、P 写的 Store 完成字节速率除以对应的 scheduler 派发逻辑字节速率。短窗口会受提交与完成错位影响，磁盘或链路的物理流量须从相应设备采集。右轴用 D 派发的逻辑 MiB 除以同窗成功请求累计的加载秒数，并发请求各自贡献耗时。 |
+| P/D 容量配比（52） | 同时查看 P、D 的平均 KV Cache 水位、运行和排队请求数。若 D 排队增长，结合 D 等共享 KV 可见的请求数判断是等待交接，还是容量吃紧。可见性等待可能已包含在 D 的排队统计中，两者应分开读取。 |
+| 关键 P95 的样本数（61、62） | 用相同标签和 `$__rate_interval` 查看对应直方图 `_count` 的增量。61 左轴是 proxy 各阶段的请求观测数，右轴是 D 引擎的生成间隔数；62 分别显示有效交接、D 本机加载、多卡就绪差和 P 保存等待的请求样本。多卡样本很少时，单个观察就可能显著改变 P95。增量按抓取窗口外推，可能有小数；缺少序列或抓取不足时留空。 |
 
 使用多个 connector 时，由负责实际传输的 connector 返回交接参数。vLLM 0.18 等版本的 `MultiConnector` 只接受一个子 connector 返回非空参数。在 Mooncake 直传、UCM 仅提供前缀缓存的组合部署中，proxy 应使用 Mooncake 模式，由 Mooncake 返回传输参数。
 
@@ -88,7 +115,7 @@ python ucm/pd/ucm_pd_disaggregation_example.py \
 
 Mooncake 直传使用同一命令，去掉 `--ucm-pd`。已有 UCM 部署也可以沿用 `--ucm-config /etc/ucm/pd.yaml` 启用中转。D 的引擎配置决定同步或异步加载。proxy 可以在无共享目录的机器上运行，Prometheus 从各服务的 HTTP 端点抓取指标。
 
-迁移旧启动命令时，删除 `--prefiller-logs`、`--decoder-logs` 及在线 `--timing-*` 参数。`--proxy-log` 仍可用于保存常规服务日志。此前基于 `pd_request_timing` 的逐请求分析只适用于历史归档。
+迁移旧启动命令时，删除 `--prefiller-logs`、`--decoder-logs` 及在线 `--timing-*` 参数。使用 `--proxy-log` 可保存 `pd_request_timing` 日志。每条记录按请求 ID 列出 proxy 实际测得的阶段耗时，单位为毫秒。这里的 `kv_status=observed` 表示取得了 proxy 计时；核对 KV 交接耗时请使用 connector 指标或下文的引擎日志。
 
 用一条单输出流式请求检查链路，然后查看 proxy 的计数。示例中将 `served-model` 换成实际服务的模型名。
 
@@ -100,6 +127,19 @@ curl -fsS http://127.0.0.1:9000/metrics | grep '^pd_proxy_ttft_seconds_count'
 ```
 
 运行 AIPerf 时，使用独占测试入口并保存客户端的 profiling records。在轮次开始和结束各抓取一次 proxy、P 和 D 的 `/metrics`，比较同一端点的桶和计数增量。原版 Mooncake 的请求级 KV 交接在指标报表中显示为 NA，两套部署都能比较从发出 D 请求到首个有效 token 的延迟。
+
+## 用 AIPerf 逐请求记录计算客户端 E2E 与 SLO goodput
+
+每轮 AIPerf 0.13.0 压测用 `--export-level records` 保存 `profile_export.jsonl`。从本仓库根目录运行下面的命令，阈值单位均为毫秒。示例要求同一条成功请求同时满足 TTFT ≤ 1000 ms、TPOT ≤ 50 ms、E2E ≤ 10000 ms；对比不同后端时应使用相同的业务阈值。[离线统计脚本](../../benchmarks/analyze_pd_aiperf.py) · [AIPerf 逐请求记录格式](https://docs.nvidia.com/aiperf/v0.13.0/tutorials/metrics-analysis/working-with-profile-export-files)
+
+```bash
+python benchmarks/analyze_pd_aiperf.py artifacts/run/profile_export.jsonl \
+  --ttft-ms 1000 --tpot-ms 50 --e2e-ms 10000
+```
+
+- **E2E** 取成功且未取消请求的 `request_latency`，从客户端开始请求计到最后一个有效内容响应。输出 `e2e_ms` 中的有效样本数和 P50/P95/P99。TTFT 取 `time_to_first_token`，TPOT 取 AIPerf 为该请求计算的平均 `inter_token_latency`。只有一个输出 token 的请求可能缺少 TPOT。
+- **Goodput（req/s）** 等于同时满足所有指定阈值的成功请求数，除以本轮首个 profiling 请求开始到最后一个 profiling 请求结束的墙钟秒数。重叠请求共用同一时间窗，失败和取消仍计入窗口，warmup 排除。每个输入文件对应一轮。
+- **核对覆盖度** 时，先将压测结束后的 `profiling_requests` 与本轮实际发起数对账，再看 `successful_requests`、`failed_requests` 和 `e2e_ms.n`。成功请求缺少所选 SLO 指标时计入 `slo_missing_requests`；有缺测时，`goodput_req_s` 表示可确认达标的吞吐。省略所有阈值仍会报告 E2E，此时 goodput 为 `null`。测量窗为零时速率也为 `null`。
 
 ## 离线估算 Mooncake 交接窗口
 

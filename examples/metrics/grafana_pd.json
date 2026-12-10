@@ -3,7 +3,7 @@
   "title": "P/D 分离性能 · UCM 与 Mooncake",
   "description": "每个面板对应一项 P/D 指标。点击图标题旁的链接图标可打开该指标的采集口径、原始面板名和 Prometheus 序列；在详情页点击「查看原图」返回数据。",
   "schemaVersion": 39,
-  "version": 3,
+  "version": 6,
   "tags": [
     "ucm",
     "pd",
@@ -478,12 +478,925 @@
     },
     {
       "type": "row",
-      "title": "vLLM 引擎 · P/D 的 token 来源与调度等待",
-      "id": 26,
+      "title": "P/D 联合诊断 · 瓶颈归因与干扰分析",
+      "id": 46,
       "collapsed": true,
       "gridPos": {
         "x": 0,
         "y": 24,
+        "w": 24,
+        "h": 1
+      },
+      "panels": [
+        {
+          "id": 47,
+          "type": "timeseries",
+          "title": "Joint · TTFT mean breakdown & UCM share of D first token",
+          "description": "首 token 三段均值与 UCM 可见、加载耗时占比\n\n`pd_proxy_prefill_http_seconds_sum`、`pd_proxy_prefill_http_seconds_count` 等。点击标题旁的链接图标查看统计口径。",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 25,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s",
+              "min": 0,
+              "noValue": "—",
+              "custom": {
+                "lineWidth": 2,
+                "fillOpacity": 7,
+                "spanNulls": false,
+                "showPoints": "auto",
+                "pointSize": 4,
+                "axisPlacement": "left",
+                "axisLabel": "阶段均值（秒）"
+              },
+              "links": [
+                {
+                  "title": "指标说明 · 首 token 三段均值与 UCM 可见、加载耗时占比",
+                  "url": "d/${__dashboard.uid}/pd?viewPanel=147&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+                  "targetBlank": false
+                }
+              ]
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byFrameRefID",
+                  "options": "D"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "percentunit"
+                  },
+                  {
+                    "id": "custom.axisPlacement",
+                    "value": "right"
+                  },
+                  {
+                    "id": "custom.axisLabel",
+                    "value": "窗口均值占比"
+                  }
+                ]
+              }
+            ]
+          },
+          "options": {
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            },
+            "legend": {
+              "placement": "bottom",
+              "showLegend": true,
+              "displayMode": "list"
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "sum by (pd_backend) (rate(pd_proxy_prefill_http_seconds_sum{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"proxy\",outcome=\"success\"}[$__rate_interval])) / (sum by (pd_backend) (rate(pd_proxy_prefill_http_seconds_count{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"proxy\",outcome=\"success\"}[$__rate_interval])) > 0)",
+              "legendFormat": "{{pd_backend}} · P HTTP 均值",
+              "range": true
+            },
+            {
+              "refId": "B",
+              "expr": "sum by (pd_backend) (rate(pd_proxy_p_response_to_d_send_seconds_sum{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"proxy\",outcome=\"success\"}[$__rate_interval])) / (sum by (pd_backend) (rate(pd_proxy_p_response_to_d_send_seconds_count{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"proxy\",outcome=\"success\"}[$__rate_interval])) > 0)",
+              "legendFormat": "{{pd_backend}} · P→D 均值",
+              "range": true
+            },
+            {
+              "refId": "C",
+              "expr": "sum by (pd_backend) (rate(pd_proxy_d_send_to_first_token_seconds_sum{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"proxy\",outcome=\"success\"}[$__rate_interval])) / (sum by (pd_backend) (rate(pd_proxy_d_send_to_first_token_seconds_count{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"proxy\",outcome=\"success\"}[$__rate_interval])) > 0)",
+              "legendFormat": "{{pd_backend}} · D→首 token 均值",
+              "range": true
+            },
+            {
+              "refId": "D",
+              "expr": "((sum by (pd_backend) (rate(ucm:pd_visibility_wait_seconds_sum{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\"}[$__rate_interval])) / (sum by (pd_backend) (rate(ucm:pd_visibility_wait_seconds_count{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\"}[$__rate_interval])) > 0)) + (sum by (pd_backend) (rate(ucm:pd_kv_load_seconds_sum{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\",worker_rank=\"scheduler\"}[$__rate_interval])) / (sum by (pd_backend) (rate(ucm:pd_kv_load_seconds_count{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\",worker_rank=\"scheduler\"}[$__rate_interval])) > 0))) / ((sum by (pd_backend) (rate(pd_proxy_d_send_to_first_token_seconds_sum{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"proxy\",outcome=\"success\"}[$__rate_interval])) / (sum by (pd_backend) (rate(pd_proxy_d_send_to_first_token_seconds_count{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"proxy\",outcome=\"success\"}[$__rate_interval])) > 0)) > 0)",
+              "legendFormat": "{{pd_backend}} · UCM(可见+加载)占 D→首 token",
+              "range": true
+            }
+          ],
+          "links": [
+            {
+              "title": "指标说明 · 首 token 三段均值与 UCM 可见、加载耗时占比",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=147&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        },
+        {
+          "id": 48,
+          "type": "timeseries",
+          "title": "Joint · D KV load bandwidth vs Decode ITL (P95)",
+          "description": "D 加载带宽与生成间隔 P95\n\n`vllm:inter_token_latency_seconds_bucket`、`vllm:inter_token_latency_seconds_count` 等。点击标题旁的链接图标查看统计口径。",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "x": 12,
+            "y": 25,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "ms",
+              "min": 0,
+              "noValue": "—",
+              "custom": {
+                "lineWidth": 2,
+                "fillOpacity": 7,
+                "spanNulls": false,
+                "showPoints": "auto",
+                "pointSize": 4,
+                "axisPlacement": "left",
+                "axisLabel": "D ITL（毫秒）"
+              },
+              "links": [
+                {
+                  "title": "指标说明 · D 加载带宽与生成间隔 P95",
+                  "url": "d/${__dashboard.uid}/pd?viewPanel=148&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+                  "targetBlank": false
+                }
+              ]
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byFrameRefID",
+                  "options": "B"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "short"
+                  },
+                  {
+                    "id": "custom.axisPlacement",
+                    "value": "right"
+                  },
+                  {
+                    "id": "custom.axisLabel",
+                    "value": "MiB/s"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byFrameRefID",
+                  "options": "C"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "short"
+                  },
+                  {
+                    "id": "custom.axisPlacement",
+                    "value": "right"
+                  },
+                  {
+                    "id": "custom.axisLabel",
+                    "value": "MiB/s"
+                  }
+                ]
+              }
+            ]
+          },
+          "options": {
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            },
+            "legend": {
+              "placement": "bottom",
+              "showLegend": true,
+              "displayMode": "list"
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "histogram_quantile(0.95, sum by (le, pd_backend) (rate(vllm:inter_token_latency_seconds_bucket{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\"}[$__rate_interval]))) * 1000 and on (pd_backend) (sum by (pd_backend) (rate(vllm:inter_token_latency_seconds_count{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\"}[$__rate_interval])) > 0)",
+              "legendFormat": "{{pd_backend}} · D ITL P95",
+              "range": true
+            },
+            {
+              "refId": "B",
+              "expr": "sum by (pd_backend) (rate(ucm:store_load_completed_bytes_total{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\"}[$__rate_interval])) / 1048576",
+              "legendFormat": "{{pd_backend}} · UCM D 加载带宽 (MiB/s)",
+              "range": true
+            },
+            {
+              "refId": "C",
+              "expr": "sum by (pd_backend) (rate(mooncake_te_read_bytes_total{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d-te\"}[$__rate_interval])) / 1048576",
+              "legendFormat": "{{pd_backend}} · Mooncake D 读带宽 (MiB/s)",
+              "range": true
+            }
+          ],
+          "links": [
+            {
+              "title": "指标说明 · D 加载带宽与生成间隔 P95",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=148&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        },
+        {
+          "id": 49,
+          "type": "timeseries",
+          "title": "Joint · P save backpressure vs Prefill HTTP (P95)",
+          "description": "P 保存阻塞、落盘积压与 Prefill HTTP P95\n\n`pd_proxy_prefill_http_seconds_bucket`、`pd_proxy_prefill_http_seconds_count` 等。点击标题旁的链接图标查看统计口径。",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 33,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s",
+              "min": 0,
+              "noValue": "—",
+              "custom": {
+                "lineWidth": 2,
+                "fillOpacity": 7,
+                "spanNulls": false,
+                "showPoints": "auto",
+                "pointSize": 4,
+                "axisPlacement": "left",
+                "axisLabel": "P95（秒）"
+              },
+              "links": [
+                {
+                  "title": "指标说明 · P 保存阻塞、落盘积压与 Prefill HTTP P95",
+                  "url": "d/${__dashboard.uid}/pd?viewPanel=149&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+                  "targetBlank": false
+                }
+              ]
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byFrameRefID",
+                  "options": "C"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "short"
+                  },
+                  {
+                    "id": "custom.axisPlacement",
+                    "value": "right"
+                  },
+                  {
+                    "id": "custom.axisLabel",
+                    "value": "待完成任务数"
+                  }
+                ]
+              }
+            ]
+          },
+          "options": {
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            },
+            "legend": {
+              "placement": "bottom",
+              "showLegend": true,
+              "displayMode": "list"
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "histogram_quantile(0.95, sum by (le, pd_backend) (rate(pd_proxy_prefill_http_seconds_bucket{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"proxy\"}[$__rate_interval]))) and on (pd_backend) (sum by (pd_backend) (rate(pd_proxy_prefill_http_seconds_count{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"proxy\"}[$__rate_interval])) > 0)",
+              "legendFormat": "{{pd_backend}} · Prefill HTTP P95",
+              "range": true
+            },
+            {
+              "refId": "B",
+              "expr": "histogram_quantile(0.95, sum by (le, pd_backend) (rate(ucm:pd_prefill_save_wait_seconds_bucket{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"p\",worker_rank=\"scheduler\"}[$__rate_interval]))) and on (pd_backend) (sum by (pd_backend) (rate(ucm:pd_prefill_save_wait_seconds_count{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"p\",worker_rank=\"scheduler\"}[$__rate_interval])) > 0)",
+              "legendFormat": "{{pd_backend}} · P 落盘阻塞等待 P95",
+              "range": true
+            },
+            {
+              "refId": "C",
+              "expr": "max by (pd_backend) (ucm:pending_dump_tasks{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"p\"})",
+              "legendFormat": "{{pd_backend}} · P 落盘单卡最大积压",
+              "range": true
+            }
+          ],
+          "links": [
+            {
+              "title": "指标说明 · P 保存阻塞、落盘积压与 Prefill HTTP P95",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=149&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        },
+        {
+          "id": 50,
+          "type": "timeseries",
+          "title": "Joint · D load concurrency & backlog vs load latency",
+          "description": "D 加载并发、单卡积压与加载慢尾\n\n`ucm:pd_kv_load_seconds_bucket`、`ucm:pd_kv_load_seconds_count` 等。点击标题旁的链接图标查看统计口径。",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "x": 12,
+            "y": 33,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s",
+              "min": 0,
+              "noValue": "—",
+              "custom": {
+                "lineWidth": 2,
+                "fillOpacity": 7,
+                "spanNulls": false,
+                "showPoints": "auto",
+                "pointSize": 4,
+                "axisPlacement": "left",
+                "axisLabel": "P95（秒）"
+              },
+              "links": [
+                {
+                  "title": "指标说明 · D 加载并发、单卡积压与加载慢尾",
+                  "url": "d/${__dashboard.uid}/pd?viewPanel=150&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+                  "targetBlank": false
+                }
+              ]
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byFrameRefID",
+                  "options": "C"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "short"
+                  },
+                  {
+                    "id": "custom.axisPlacement",
+                    "value": "right"
+                  },
+                  {
+                    "id": "custom.axisLabel",
+                    "value": "请求数 / 任务数"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byFrameRefID",
+                  "options": "D"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "short"
+                  },
+                  {
+                    "id": "custom.axisPlacement",
+                    "value": "right"
+                  },
+                  {
+                    "id": "custom.axisLabel",
+                    "value": "请求数 / 任务数"
+                  }
+                ]
+              }
+            ]
+          },
+          "options": {
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            },
+            "legend": {
+              "placement": "bottom",
+              "showLegend": true,
+              "displayMode": "list"
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "histogram_quantile(0.95, sum by (le, pd_backend) (rate(ucm:pd_kv_load_seconds_bucket{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\",worker_rank=\"scheduler\"}[$__rate_interval]))) and on (pd_backend) (sum by (pd_backend) (rate(ucm:pd_kv_load_seconds_count{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\",worker_rank=\"scheduler\"}[$__rate_interval])) > 0)",
+              "legendFormat": "{{pd_backend}} · D 本机纯加载 P95",
+              "range": true
+            },
+            {
+              "refId": "B",
+              "expr": "histogram_quantile(0.95, sum by (le, pd_backend) (rate(ucm:pd_worker_ready_spread_seconds_bucket{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\",worker_rank=\"scheduler\"}[$__rate_interval]))) and on (pd_backend) (sum by (pd_backend) (rate(ucm:pd_worker_ready_spread_seconds_count{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\",worker_rank=\"scheduler\"}[$__rate_interval])) > 0)",
+              "legendFormat": "{{pd_backend}} · 多卡就绪时间差 P95",
+              "range": true
+            },
+            {
+              "refId": "C",
+              "expr": "sum by (pd_backend) (ucm:pd_loading_requests{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\",worker_rank=\"scheduler\"})",
+              "legendFormat": "{{pd_backend}} · D 活跃加载请求数",
+              "range": true
+            },
+            {
+              "refId": "D",
+              "expr": "max by (pd_backend) (ucm:pending_load_tasks{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\"})",
+              "legendFormat": "{{pd_backend}} · D 加载单卡最大积压",
+              "range": true
+            }
+          ],
+          "links": [
+            {
+              "title": "指标说明 · D 加载并发、单卡积压与加载慢尾",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=150&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        },
+        {
+          "id": 51,
+          "type": "timeseries",
+          "title": "Joint · Store/logical KV amplification & effective load BW",
+          "description": "P/D 搬运放大比与 D 有效逻辑加载带宽\n\n`ucm:store_load_completed_bytes_total`、`ucm:scheduler_load_bytes_total` 等。点击标题旁的链接图标查看统计口径。",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 41,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "min": 0,
+              "noValue": "—",
+              "custom": {
+                "lineWidth": 2,
+                "fillOpacity": 7,
+                "spanNulls": false,
+                "showPoints": "auto",
+                "pointSize": 4,
+                "axisPlacement": "left",
+                "axisLabel": "Store / 逻辑字节（倍）"
+              },
+              "links": [
+                {
+                  "title": "指标说明 · P/D 搬运放大比与 D 有效逻辑加载带宽",
+                  "url": "d/${__dashboard.uid}/pd?viewPanel=151&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+                  "targetBlank": false
+                }
+              ]
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byFrameRefID",
+                  "options": "C"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "short"
+                  },
+                  {
+                    "id": "custom.axisPlacement",
+                    "value": "right"
+                  },
+                  {
+                    "id": "custom.axisLabel",
+                    "value": "MiB/s"
+                  }
+                ]
+              }
+            ]
+          },
+          "options": {
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            },
+            "legend": {
+              "placement": "bottom",
+              "showLegend": true,
+              "displayMode": "list"
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "sum by (pd_backend) (rate(ucm:store_load_completed_bytes_total{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\"}[$__rate_interval])) / (sum by (pd_backend) (rate(ucm:scheduler_load_bytes_total{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\",worker_rank=\"scheduler\"}[$__rate_interval])) > 0)",
+              "legendFormat": "{{pd_backend}} · D 读放大比 (Store/Logical)",
+              "range": true
+            },
+            {
+              "refId": "B",
+              "expr": "sum by (pd_backend) (rate(ucm:store_dump_completed_bytes_total{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"p\"}[$__rate_interval])) / (sum by (pd_backend) (rate(ucm:scheduler_save_bytes_total{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"p\",worker_rank=\"scheduler\"}[$__rate_interval])) > 0)",
+              "legendFormat": "{{pd_backend}} · P 写放大比 (Store/Logical)",
+              "range": true
+            },
+            {
+              "refId": "C",
+              "expr": "(sum by (pd_backend) (rate(ucm:scheduler_load_bytes_total{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\",worker_rank=\"scheduler\"}[$__rate_interval])) / (sum by (pd_backend) (rate(ucm:pd_kv_load_seconds_sum{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\",worker_rank=\"scheduler\"}[$__rate_interval])) > 0)) / 1048576",
+              "legendFormat": "{{pd_backend}} · 单请求有效逻辑加载带宽 (MiB/s)",
+              "range": true
+            }
+          ],
+          "links": [
+            {
+              "title": "指标说明 · P/D 搬运放大比与 D 有效逻辑加载带宽",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=151&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        },
+        {
+          "id": 52,
+          "type": "timeseries",
+          "title": "Joint · P/D capacity balance (KV cache, running, waiting & visibility)",
+          "description": "P/D 缓存水位、运行并发与可见性等待\n\n`vllm:kv_cache_usage_perc`、`vllm:num_requests_running` 等。点击标题旁的链接图标查看统计口径。",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "x": 12,
+            "y": 41,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percentunit",
+              "min": 0,
+              "noValue": "—",
+              "custom": {
+                "lineWidth": 2,
+                "fillOpacity": 7,
+                "spanNulls": false,
+                "showPoints": "auto",
+                "pointSize": 4,
+                "axisPlacement": "left",
+                "axisLabel": "KV Cache 使用率"
+              },
+              "links": [
+                {
+                  "title": "指标说明 · P/D 缓存水位、运行并发与可见性等待",
+                  "url": "d/${__dashboard.uid}/pd?viewPanel=152&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+                  "targetBlank": false
+                }
+              ]
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byFrameRefID",
+                  "options": "A"
+                },
+                "properties": [
+                  {
+                    "id": "max",
+                    "value": 1
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byFrameRefID",
+                  "options": "B"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "short"
+                  },
+                  {
+                    "id": "custom.axisPlacement",
+                    "value": "right"
+                  },
+                  {
+                    "id": "custom.axisLabel",
+                    "value": "请求数"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byFrameRefID",
+                  "options": "C"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "short"
+                  },
+                  {
+                    "id": "custom.axisPlacement",
+                    "value": "right"
+                  },
+                  {
+                    "id": "custom.axisLabel",
+                    "value": "请求数"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byFrameRefID",
+                  "options": "D"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "short"
+                  },
+                  {
+                    "id": "custom.axisPlacement",
+                    "value": "right"
+                  },
+                  {
+                    "id": "custom.axisLabel",
+                    "value": "请求数"
+                  }
+                ]
+              }
+            ]
+          },
+          "options": {
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            },
+            "legend": {
+              "placement": "bottom",
+              "showLegend": true,
+              "displayMode": "list"
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "avg by (pd_backend, pd_role) (vllm:kv_cache_usage_perc{pd_backend=~\"$backend\",job=~\"$job\",pd_role=~\"p|d\"})",
+              "legendFormat": "{{pd_backend}} · {{pd_role}} KV Cache 使用率",
+              "range": true
+            },
+            {
+              "refId": "B",
+              "expr": "sum by (pd_backend, pd_role) (vllm:num_requests_running{pd_backend=~\"$backend\",job=~\"$job\",pd_role=~\"p|d\"})",
+              "legendFormat": "{{pd_backend}} · {{pd_role}} 运行中",
+              "range": true
+            },
+            {
+              "refId": "C",
+              "expr": "sum by (pd_backend, pd_role) (vllm:num_requests_waiting{pd_backend=~\"$backend\",job=~\"$job\",pd_role=~\"p|d\"})",
+              "legendFormat": "{{pd_backend}} · {{pd_role}} 排队中",
+              "range": true
+            },
+            {
+              "refId": "D",
+              "expr": "sum by (pd_backend) (ucm:pd_visibility_waiting_requests{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\",worker_rank=\"scheduler\"})",
+              "legendFormat": "{{pd_backend}} · D 等共享 KV",
+              "range": true
+            }
+          ],
+          "links": [
+            {
+              "title": "指标说明 · P/D 缓存水位、运行并发与可见性等待",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=152&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        },
+        {
+          "id": 61,
+          "type": "timeseries",
+          "title": "P95 sample counts · Proxy stages & Decode ITL",
+          "description": "Proxy 请求阶段与 D ITL 的 P95 有效样本数。点击标题旁的链接图标查看统计口径。",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 49,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "min": 0,
+              "noValue": "—",
+              "custom": {
+                "lineWidth": 2,
+                "fillOpacity": 7,
+                "spanNulls": false,
+                "showPoints": "auto",
+                "pointSize": 4,
+                "axisPlacement": "left",
+                "axisLabel": "请求样本 / 窗口"
+              },
+              "links": [
+                {
+                  "title": "指标说明 · Proxy 请求阶段与 D ITL 的 P95 有效样本数",
+                  "url": "d/${__dashboard.uid}/pd?viewPanel=161&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+                  "targetBlank": false
+                }
+              ]
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byFrameRefID",
+                  "options": "D"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "suffix: 间隔"
+                  },
+                  {
+                    "id": "custom.axisPlacement",
+                    "value": "right"
+                  },
+                  {
+                    "id": "custom.axisLabel",
+                    "value": "生成间隔样本 / 窗口"
+                  }
+                ]
+              }
+            ]
+          },
+          "options": {
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            },
+            "legend": {
+              "placement": "bottom",
+              "showLegend": true,
+              "displayMode": "list"
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "sum by (pd_backend) (increase(pd_proxy_ttft_seconds_count{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"proxy\"}[$__rate_interval]))",
+              "legendFormat": "{{pd_backend}} · TTFT 请求",
+              "range": true
+            },
+            {
+              "refId": "B",
+              "expr": "sum by (pd_backend) (increase(pd_proxy_prefill_http_seconds_count{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"proxy\"}[$__rate_interval]))",
+              "legendFormat": "{{pd_backend}} · P HTTP 请求",
+              "range": true
+            },
+            {
+              "refId": "C",
+              "expr": "sum by (pd_backend) (increase(pd_proxy_d_send_to_first_token_seconds_count{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"proxy\"}[$__rate_interval]))",
+              "legendFormat": "{{pd_backend}} · D→首 token 请求",
+              "range": true
+            },
+            {
+              "refId": "D",
+              "expr": "sum by (pd_backend) (increase(vllm:inter_token_latency_seconds_count{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\"}[$__rate_interval]))",
+              "legendFormat": "{{pd_backend}} · D 生成间隔",
+              "range": true
+            },
+            {
+              "refId": "E",
+              "expr": "sum by (pd_backend) (increase(pd_proxy_p_response_to_d_send_seconds_count{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"proxy\"}[$__rate_interval]))",
+              "legendFormat": "{{pd_backend}} · P→D 转发请求",
+              "range": true
+            }
+          ],
+          "links": [
+            {
+              "title": "指标说明 · Proxy 请求阶段与 D ITL 的 P95 有效样本数",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=161&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        },
+        {
+          "id": 62,
+          "type": "timeseries",
+          "title": "P95 sample counts · UCM handoff, load, rank spread & save wait",
+          "description": "UCM 交接、加载、多卡就绪差与保存等待的 P95 有效样本数。点击标题旁的链接图标查看统计口径。",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "x": 12,
+            "y": 49,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "min": 0,
+              "noValue": "—",
+              "custom": {
+                "lineWidth": 2,
+                "fillOpacity": 7,
+                "spanNulls": false,
+                "showPoints": "auto",
+                "pointSize": 4,
+                "axisPlacement": "left",
+                "axisLabel": "请求样本 / 窗口"
+              },
+              "links": [
+                {
+                  "title": "指标说明 · UCM 交接、加载、多卡就绪差与保存等待的 P95 有效样本数",
+                  "url": "d/${__dashboard.uid}/pd?viewPanel=162&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+                  "targetBlank": false
+                }
+              ]
+            },
+            "overrides": []
+          },
+          "options": {
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            },
+            "legend": {
+              "placement": "bottom",
+              "showLegend": true,
+              "displayMode": "list"
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "sum by (pd_backend) (increase(ucm:pd_kv_handoff_seconds_count{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\"}[$__rate_interval]))",
+              "legendFormat": "{{pd_backend}} · P→D 有效交接",
+              "range": true
+            },
+            {
+              "refId": "B",
+              "expr": "sum by (pd_backend) (increase(ucm:pd_kv_load_seconds_count{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\",worker_rank=\"scheduler\"}[$__rate_interval]))",
+              "legendFormat": "{{pd_backend}} · D 本机加载",
+              "range": true
+            },
+            {
+              "refId": "C",
+              "expr": "sum by (pd_backend) (increase(ucm:pd_worker_ready_spread_seconds_count{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\",worker_rank=\"scheduler\"}[$__rate_interval]))",
+              "legendFormat": "{{pd_backend}} · D 多卡就绪差",
+              "range": true
+            },
+            {
+              "refId": "D",
+              "expr": "sum by (pd_backend) (increase(ucm:pd_prefill_save_wait_seconds_count{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"p\",worker_rank=\"scheduler\"}[$__rate_interval]))",
+              "legendFormat": "{{pd_backend}} · P 保存等待",
+              "range": true
+            }
+          ],
+          "links": [
+            {
+              "title": "指标说明 · UCM 交接、加载、多卡就绪差与保存等待的 P95 有效样本数",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=162&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "row",
+      "title": "vLLM 引擎 · P/D 吞吐、ITL、水位与调度等待",
+      "id": 26,
+      "collapsed": true,
+      "gridPos": {
+        "x": 0,
+        "y": 25,
         "w": 24,
         "h": 1
       },
@@ -927,6 +1840,723 @@
               "targetBlank": false
             }
           ]
+        },
+        {
+          "id": 53,
+          "type": "timeseries",
+          "title": "Decode inter-token latency · ITL (P50 / P95 / P99)",
+          "description": "D 端生成间隔 ITL 的 P50、P95 与 P99\n\n`vllm:inter_token_latency_seconds_bucket`、`vllm:inter_token_latency_seconds_count`。点击标题旁的链接图标查看统计口径。",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 41,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "ms",
+              "min": 0,
+              "noValue": "—",
+              "custom": {
+                "lineWidth": 2,
+                "fillOpacity": 7,
+                "spanNulls": false,
+                "showPoints": "auto",
+                "pointSize": 4,
+                "axisPlacement": "left",
+                "axisLabel": "ITL（毫秒）"
+              },
+              "links": [
+                {
+                  "title": "指标说明 · D 端生成间隔 ITL 的 P50、P95 与 P99",
+                  "url": "d/${__dashboard.uid}/pd?viewPanel=153&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+                  "targetBlank": false
+                }
+              ]
+            },
+            "overrides": []
+          },
+          "options": {
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            },
+            "legend": {
+              "placement": "bottom",
+              "showLegend": true,
+              "displayMode": "list"
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "histogram_quantile(0.5, sum by (le, pd_backend) (rate(vllm:inter_token_latency_seconds_bucket{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\"}[$__rate_interval]))) * 1000 and on (pd_backend) (sum by (pd_backend) (rate(vllm:inter_token_latency_seconds_count{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\"}[$__rate_interval])) > 0)",
+              "legendFormat": "{{pd_backend}} · P50",
+              "range": true
+            },
+            {
+              "refId": "B",
+              "expr": "histogram_quantile(0.95, sum by (le, pd_backend) (rate(vllm:inter_token_latency_seconds_bucket{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\"}[$__rate_interval]))) * 1000 and on (pd_backend) (sum by (pd_backend) (rate(vllm:inter_token_latency_seconds_count{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\"}[$__rate_interval])) > 0)",
+              "legendFormat": "{{pd_backend}} · P95",
+              "range": true
+            },
+            {
+              "refId": "C",
+              "expr": "histogram_quantile(0.99, sum by (le, pd_backend) (rate(vllm:inter_token_latency_seconds_bucket{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\"}[$__rate_interval]))) * 1000 and on (pd_backend) (sum by (pd_backend) (rate(vllm:inter_token_latency_seconds_count{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\"}[$__rate_interval])) > 0)",
+              "legendFormat": "{{pd_backend}} · P99",
+              "range": true
+            }
+          ],
+          "links": [
+            {
+              "title": "指标说明 · D 端生成间隔 ITL 的 P50、P95 与 P99",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=153&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        },
+        {
+          "id": 54,
+          "type": "timeseries",
+          "title": "P/D token throughput (Prefill prompt & Decode generation, tok/s)",
+          "description": "P 提示 token 吞吐与 D 生成 token 吞吐\n\n`vllm:prompt_tokens_total`、`vllm:generation_tokens_total`。点击标题旁的链接图标查看统计口径。",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "x": 12,
+            "y": 41,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "min": 0,
+              "noValue": "—",
+              "custom": {
+                "lineWidth": 2,
+                "fillOpacity": 7,
+                "spanNulls": false,
+                "showPoints": "auto",
+                "pointSize": 4,
+                "axisPlacement": "left",
+                "axisLabel": "tok/s"
+              },
+              "links": [
+                {
+                  "title": "指标说明 · P 提示 token 吞吐与 D 生成 token 吞吐",
+                  "url": "d/${__dashboard.uid}/pd?viewPanel=154&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+                  "targetBlank": false
+                }
+              ]
+            },
+            "overrides": []
+          },
+          "options": {
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            },
+            "legend": {
+              "placement": "bottom",
+              "showLegend": true,
+              "displayMode": "list"
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "sum by (pd_backend) (rate(vllm:prompt_tokens_total{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"p\"}[$__rate_interval]))",
+              "legendFormat": "{{pd_backend}} · P prompt (tok/s)",
+              "range": true
+            },
+            {
+              "refId": "B",
+              "expr": "sum by (pd_backend) (rate(vllm:generation_tokens_total{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\"}[$__rate_interval]))",
+              "legendFormat": "{{pd_backend}} · D generation (tok/s)",
+              "range": true
+            }
+          ],
+          "links": [
+            {
+              "title": "指标说明 · P 提示 token 吞吐与 D 生成 token 吞吐",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=154&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        },
+        {
+          "id": 55,
+          "type": "timeseries",
+          "title": "KV cache usage & preemption rate at P and D",
+          "description": "P/D KV 缓存水位与请求抢占速率\n\n`vllm:kv_cache_usage_perc`、`vllm:num_preemptions_total`。点击标题旁的链接图标查看统计口径。",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 49,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percentunit",
+              "min": 0,
+              "noValue": "—",
+              "custom": {
+                "lineWidth": 2,
+                "fillOpacity": 7,
+                "spanNulls": false,
+                "showPoints": "auto",
+                "pointSize": 4,
+                "axisPlacement": "left",
+                "axisLabel": "KV Cache 使用率"
+              },
+              "links": [
+                {
+                  "title": "指标说明 · P/D KV 缓存水位与请求抢占速率",
+                  "url": "d/${__dashboard.uid}/pd?viewPanel=155&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+                  "targetBlank": false
+                }
+              ]
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byFrameRefID",
+                  "options": "A"
+                },
+                "properties": [
+                  {
+                    "id": "max",
+                    "value": 1
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byFrameRefID",
+                  "options": "B"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "ops"
+                  },
+                  {
+                    "id": "custom.axisPlacement",
+                    "value": "right"
+                  },
+                  {
+                    "id": "custom.axisLabel",
+                    "value": "抢占次数 / 秒"
+                  }
+                ]
+              }
+            ]
+          },
+          "options": {
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            },
+            "legend": {
+              "placement": "bottom",
+              "showLegend": true,
+              "displayMode": "list"
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "avg by (pd_backend, pd_role) (vllm:kv_cache_usage_perc{pd_backend=~\"$backend\",job=~\"$job\",pd_role=~\"p|d\"})",
+              "legendFormat": "{{pd_backend}} · {{pd_role}} KV Cache 使用率",
+              "range": true
+            },
+            {
+              "refId": "B",
+              "expr": "sum by (pd_backend, pd_role) (rate(vllm:num_preemptions_total{pd_backend=~\"$backend\",job=~\"$job\",pd_role=~\"p|d\"}[$__rate_interval]))",
+              "legendFormat": "{{pd_backend}} · {{pd_role}} 抢占速率",
+              "range": true
+            }
+          ],
+          "links": [
+            {
+              "title": "指标说明 · P/D KV 缓存水位与请求抢占速率",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=155&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        },
+        {
+          "id": 56,
+          "type": "timeseries",
+          "title": "Requests running at P and D",
+          "description": "P/D 正在执行的请求并发数\n\n`vllm:num_requests_running`。点击标题旁的链接图标查看统计口径。",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "x": 12,
+            "y": 49,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "min": 0,
+              "noValue": "—",
+              "custom": {
+                "lineWidth": 2,
+                "fillOpacity": 7,
+                "spanNulls": false,
+                "showPoints": "auto",
+                "pointSize": 4,
+                "axisPlacement": "left",
+                "axisLabel": "请求数"
+              },
+              "links": [
+                {
+                  "title": "指标说明 · P/D 正在执行的请求并发数",
+                  "url": "d/${__dashboard.uid}/pd?viewPanel=156&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+                  "targetBlank": false
+                }
+              ]
+            },
+            "overrides": []
+          },
+          "options": {
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            },
+            "legend": {
+              "placement": "bottom",
+              "showLegend": true,
+              "displayMode": "list"
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "sum by (pd_backend, pd_role) (vllm:num_requests_running{pd_backend=~\"$backend\",job=~\"$job\",pd_role=~\"p|d\"})",
+              "legendFormat": "{{pd_backend}} · {{pd_role}} 运行中",
+              "range": true
+            }
+          ],
+          "links": [
+            {
+              "title": "指标说明 · P/D 正在执行的请求并发数",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=156&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        },
+        {
+          "id": 57,
+          "type": "timeseries",
+          "title": "D async KV fetch · Waiting requests by stage",
+          "description": "D 异步 KV 加载各阶段的等待请求数。点击标题旁的链接图标查看统计口径。",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 57,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "min": 0,
+              "noValue": "—",
+              "custom": {
+                "lineWidth": 2,
+                "fillOpacity": 7,
+                "spanNulls": false,
+                "showPoints": "auto",
+                "pointSize": 4,
+                "axisPlacement": "left",
+                "axisLabel": "请求数",
+                "lineInterpolation": "stepAfter"
+              },
+              "links": [
+                {
+                  "title": "指标说明 · D 异步 KV 加载各阶段的等待请求数",
+                  "url": "d/${__dashboard.uid}/pd?viewPanel=157&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+                  "targetBlank": false
+                }
+              ]
+            },
+            "overrides": []
+          },
+          "options": {
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            },
+            "legend": {
+              "placement": "bottom",
+              "showLegend": true,
+              "displayMode": "list"
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "sum by (pd_backend, stage) (vllm:num_requests_kv_fetch_by_stage{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\",stage=~\"waiting_to_start|in_progress|completed_waiting\"})",
+              "legendFormat": "{{pd_backend}} · {{stage}}",
+              "range": true
+            }
+          ],
+          "links": [
+            {
+              "title": "指标说明 · D 异步 KV 加载各阶段的等待请求数",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=157&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        },
+        {
+          "id": 58,
+          "type": "timeseries",
+          "title": "Request lengths · P input & D generated tokens (P50 / P95)",
+          "description": "P 输入和 D 实际输出的请求长度分布。点击标题旁的链接图标查看统计口径。",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "x": 12,
+            "y": 57,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "min": 0,
+              "noValue": "—",
+              "custom": {
+                "lineWidth": 2,
+                "fillOpacity": 7,
+                "spanNulls": false,
+                "showPoints": "auto",
+                "pointSize": 4,
+                "axisPlacement": "left",
+                "axisLabel": "token / 请求"
+              },
+              "links": [
+                {
+                  "title": "指标说明 · P 输入和 D 实际输出的请求长度分布",
+                  "url": "d/${__dashboard.uid}/pd?viewPanel=158&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+                  "targetBlank": false
+                }
+              ]
+            },
+            "overrides": []
+          },
+          "options": {
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            },
+            "legend": {
+              "placement": "bottom",
+              "showLegend": true,
+              "displayMode": "list"
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "histogram_quantile(0.5, sum by (le, pd_backend) (rate(vllm:request_prompt_tokens_bucket{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"p\"}[$__rate_interval]))) and on (pd_backend) (sum by (pd_backend) (rate(vllm:request_prompt_tokens_count{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"p\"}[$__rate_interval])) > 0)",
+              "legendFormat": "{{pd_backend}} · P 输入 · P50",
+              "range": true
+            },
+            {
+              "refId": "B",
+              "expr": "histogram_quantile(0.95, sum by (le, pd_backend) (rate(vllm:request_prompt_tokens_bucket{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"p\"}[$__rate_interval]))) and on (pd_backend) (sum by (pd_backend) (rate(vllm:request_prompt_tokens_count{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"p\"}[$__rate_interval])) > 0)",
+              "legendFormat": "{{pd_backend}} · P 输入 · P95",
+              "range": true
+            },
+            {
+              "refId": "C",
+              "expr": "histogram_quantile(0.5, sum by (le, pd_backend) (rate(vllm:request_generation_tokens_bucket{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\"}[$__rate_interval]))) and on (pd_backend) (sum by (pd_backend) (rate(vllm:request_generation_tokens_count{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\"}[$__rate_interval])) > 0)",
+              "legendFormat": "{{pd_backend}} · D 实际输出 · P50",
+              "range": true
+            },
+            {
+              "refId": "D",
+              "expr": "histogram_quantile(0.95, sum by (le, pd_backend) (rate(vllm:request_generation_tokens_bucket{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\"}[$__rate_interval]))) and on (pd_backend) (sum by (pd_backend) (rate(vllm:request_generation_tokens_count{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\"}[$__rate_interval])) > 0)",
+              "legendFormat": "{{pd_backend}} · D 实际输出 · P95",
+              "range": true
+            }
+          ],
+          "links": [
+            {
+              "title": "指标说明 · P 输入和 D 实际输出的请求长度分布",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=158&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        },
+        {
+          "id": 59,
+          "type": "timeseries",
+          "title": "Waiting requests per P/D replica",
+          "description": "各 P/D 副本的排队请求数。点击标题旁的链接图标查看统计口径。",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 65,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "min": 0,
+              "noValue": "—",
+              "custom": {
+                "lineWidth": 2,
+                "fillOpacity": 7,
+                "spanNulls": false,
+                "showPoints": "auto",
+                "pointSize": 4,
+                "axisPlacement": "left",
+                "axisLabel": "请求数",
+                "lineInterpolation": "stepAfter"
+              },
+              "links": [
+                {
+                  "title": "指标说明 · 各 P/D 副本的排队请求数",
+                  "url": "d/${__dashboard.uid}/pd?viewPanel=159&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+                  "targetBlank": false
+                }
+              ]
+            },
+            "overrides": []
+          },
+          "options": {
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            },
+            "legend": {
+              "placement": "bottom",
+              "showLegend": true,
+              "displayMode": "list"
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "vllm:num_requests_waiting{pd_backend=~\"$backend\",job=~\"$job\",pd_role=~\"p|d\"}",
+              "legendFormat": "{{pd_backend}} · {{pd_role}} · {{job}} · {{instance}} · engine {{engine}}",
+              "range": true
+            }
+          ],
+          "links": [
+            {
+              "title": "指标说明 · 各 P/D 副本的排队请求数",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=159&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        },
+        {
+          "id": 60,
+          "type": "timeseries",
+          "title": "KV cache usage per P/D replica",
+          "description": "各 P/D 副本的 KV Cache 水位。点击标题旁的链接图标查看统计口径。",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "x": 12,
+            "y": 65,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percentunit",
+              "min": 0,
+              "noValue": "—",
+              "custom": {
+                "lineWidth": 2,
+                "fillOpacity": 7,
+                "spanNulls": false,
+                "showPoints": "auto",
+                "pointSize": 4,
+                "axisPlacement": "left",
+                "axisLabel": "KV Cache 使用率",
+                "lineInterpolation": "stepAfter"
+              },
+              "links": [
+                {
+                  "title": "指标说明 · 各 P/D 副本的 KV Cache 水位",
+                  "url": "d/${__dashboard.uid}/pd?viewPanel=160&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+                  "targetBlank": false
+                }
+              ],
+              "max": 1
+            },
+            "overrides": []
+          },
+          "options": {
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            },
+            "legend": {
+              "placement": "bottom",
+              "showLegend": true,
+              "displayMode": "list"
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "vllm:kv_cache_usage_perc{pd_backend=~\"$backend\",job=~\"$job\",pd_role=~\"p|d\"}",
+              "legendFormat": "{{pd_backend}} · {{pd_role}} · {{job}} · {{instance}} · engine {{engine}}",
+              "range": true
+            }
+          ],
+          "links": [
+            {
+              "title": "指标说明 · 各 P/D 副本的 KV Cache 水位",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=160&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        },
+        {
+          "id": 63,
+          "type": "table",
+          "title": "P input & D output length distribution (Selected range)",
+          "description": "所选时段内 P 输入与 D 实际输出长度的累计分布。每行显示长度不超过该 token 上限的请求占比。",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 73,
+            "w": 24,
+            "h": 9
+          },
+          "fieldConfig": {
+            "defaults": {
+              "noValue": "—",
+              "links": [
+                {
+                  "title": "指标说明 · 所选时段内 P 输入与 D 实际输出长度的累计分布",
+                  "url": "d/${__dashboard.uid}/pd?viewPanel=163&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+                  "targetBlank": false
+                }
+              ]
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "累计请求占比"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "percentunit"
+                  },
+                  {
+                    "id": "min",
+                    "value": 0
+                  },
+                  {
+                    "id": "max",
+                    "value": 1
+                  }
+                ]
+              }
+            ]
+          },
+          "options": {
+            "showHeader": true,
+            "cellHeight": "sm",
+            "sortBy": [
+              {
+                "displayName": "长度上限（≤ token）",
+                "desc": false
+              }
+            ]
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "(sum by (pd_backend, pd_role, le) (increase(vllm:request_prompt_tokens_bucket{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"p\",le!=\"+Inf\"}[$__range])) / on (pd_backend, pd_role) group_left() (sum by (pd_backend, pd_role) (increase(vllm:request_prompt_tokens_count{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"p\"}[$__range])) > 0))\nor\n(sum by (pd_backend, pd_role, le) (increase(vllm:request_generation_tokens_bucket{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\",le!=\"+Inf\"}[$__range])) / on (pd_backend, pd_role) group_left() (sum by (pd_backend, pd_role) (increase(vllm:request_generation_tokens_count{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\"}[$__range])) > 0))",
+              "range": false,
+              "instant": true,
+              "format": "table"
+            }
+          ],
+          "transformations": [
+            {
+              "id": "convertFieldType",
+              "options": {
+                "conversions": [
+                  {
+                    "targetField": "le",
+                    "destinationType": "number"
+                  }
+                ]
+              }
+            },
+            {
+              "id": "organize",
+              "options": {
+                "excludeByName": {
+                  "Time": true,
+                  "__name__": true
+                },
+                "indexByName": {
+                  "pd_backend": 0,
+                  "pd_role": 1,
+                  "le": 2,
+                  "Value": 3
+                },
+                "renameByName": {
+                  "pd_backend": "后端",
+                  "pd_role": "角色",
+                  "le": "长度上限（≤ token）",
+                  "Value": "累计请求占比"
+                }
+              }
+            }
+          ],
+          "links": [
+            {
+              "title": "指标说明 · 所选时段内 P 输入与 D 实际输出长度的累计分布",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=163&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
         }
       ]
     },
@@ -937,7 +2567,7 @@
       "collapsed": true,
       "gridPos": {
         "x": 0,
-        "y": 25,
+        "y": 26,
         "w": 24,
         "h": 1
       },
@@ -1293,6 +2923,190 @@
               "targetBlank": false
             }
           ]
+        },
+        {
+          "id": 38,
+          "type": "timeseries",
+          "title": "UCM · D local KV load latency (P50 / P95 / Mean)",
+          "description": "D 本机 KV 加载耗时\n\n`ucm:pd_kv_load_seconds_bucket`、`ucm:pd_kv_load_seconds_count` 等。点击标题旁的链接图标查看统计口径。",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 40,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s",
+              "min": 0,
+              "noValue": "—",
+              "custom": {
+                "lineWidth": 2,
+                "fillOpacity": 7,
+                "spanNulls": false,
+                "showPoints": "always",
+                "pointSize": 4
+              },
+              "links": [
+                {
+                  "title": "指标说明 · D 本机 KV 加载耗时",
+                  "url": "d/${__dashboard.uid}/pd?viewPanel=138&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+                  "targetBlank": false
+                }
+              ]
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byRegexp",
+                  "options": "/ · P95$/"
+                },
+                "properties": [
+                  {
+                    "id": "custom.lineStyle",
+                    "value": {
+                      "fill": "dash",
+                      "dash": [
+                        6,
+                        4
+                      ]
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          "options": {
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            },
+            "legend": {
+              "placement": "bottom",
+              "showLegend": true,
+              "displayMode": "list"
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "histogram_quantile(0.5, sum by (le, pd_backend) (rate(ucm:pd_kv_load_seconds_bucket{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\",worker_rank=\"scheduler\"}[$__rate_interval]))) and on (pd_backend) (sum by (pd_backend) (rate(ucm:pd_kv_load_seconds_count{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\",worker_rank=\"scheduler\"}[$__rate_interval])) > 0)",
+              "legendFormat": "{{pd_backend}} · P50",
+              "range": true
+            },
+            {
+              "refId": "B",
+              "expr": "histogram_quantile(0.95, sum by (le, pd_backend) (rate(ucm:pd_kv_load_seconds_bucket{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\",worker_rank=\"scheduler\"}[$__rate_interval]))) and on (pd_backend) (sum by (pd_backend) (rate(ucm:pd_kv_load_seconds_count{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\",worker_rank=\"scheduler\"}[$__rate_interval])) > 0)",
+              "legendFormat": "{{pd_backend}} · P95",
+              "range": true
+            },
+            {
+              "refId": "C",
+              "expr": "sum by (pd_backend) (rate(ucm:pd_kv_load_seconds_sum{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\",worker_rank=\"scheduler\"}[$__rate_interval])) / (sum by (pd_backend) (rate(ucm:pd_kv_load_seconds_count{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\",worker_rank=\"scheduler\"}[$__rate_interval])) > 0)",
+              "legendFormat": "{{pd_backend}} · 均值",
+              "range": true
+            }
+          ],
+          "links": [
+            {
+              "title": "指标说明 · D 本机 KV 加载耗时",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=138&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        },
+        {
+          "id": 39,
+          "type": "timeseries",
+          "title": "UCM · P prefill save wait (P95 / Mean)",
+          "description": "P 端等待保存 KV 的耗时\n\n`ucm:pd_prefill_save_wait_seconds_bucket`、`ucm:pd_prefill_save_wait_seconds_count` 等。点击标题旁的链接图标查看统计口径。",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "x": 12,
+            "y": 40,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s",
+              "min": 0,
+              "noValue": "—",
+              "custom": {
+                "lineWidth": 2,
+                "fillOpacity": 7,
+                "spanNulls": false,
+                "showPoints": "always",
+                "pointSize": 4
+              },
+              "links": [
+                {
+                  "title": "指标说明 · P 端等待保存 KV 的耗时",
+                  "url": "d/${__dashboard.uid}/pd?viewPanel=139&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+                  "targetBlank": false
+                }
+              ]
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byRegexp",
+                  "options": "/ · P95$/"
+                },
+                "properties": [
+                  {
+                    "id": "custom.lineStyle",
+                    "value": {
+                      "fill": "dash",
+                      "dash": [
+                        6,
+                        4
+                      ]
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          "options": {
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            },
+            "legend": {
+              "placement": "bottom",
+              "showLegend": true,
+              "displayMode": "list"
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "histogram_quantile(0.95, sum by (le, pd_backend) (rate(ucm:pd_prefill_save_wait_seconds_bucket{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"p\",worker_rank=\"scheduler\"}[$__rate_interval]))) and on (pd_backend) (sum by (pd_backend) (rate(ucm:pd_prefill_save_wait_seconds_count{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"p\",worker_rank=\"scheduler\"}[$__rate_interval])) > 0)",
+              "legendFormat": "{{pd_backend}} · P95",
+              "range": true
+            },
+            {
+              "refId": "B",
+              "expr": "sum by (pd_backend) (rate(ucm:pd_prefill_save_wait_seconds_sum{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"p\",worker_rank=\"scheduler\"}[$__rate_interval])) / (sum by (pd_backend) (rate(ucm:pd_prefill_save_wait_seconds_count{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"p\",worker_rank=\"scheduler\"}[$__rate_interval])) > 0)",
+              "legendFormat": "{{pd_backend}} · 均值",
+              "range": true
+            }
+          ],
+          "links": [
+            {
+              "title": "指标说明 · P 端等待保存 KV 的耗时",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=139&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
         }
       ]
     },
@@ -1303,7 +3117,7 @@
       "collapsed": true,
       "gridPos": {
         "x": 0,
-        "y": 26,
+        "y": 27,
         "w": 24,
         "h": 1
       },
@@ -1612,6 +3426,507 @@
               "targetBlank": false
             }
           ]
+        },
+        {
+          "id": 40,
+          "type": "timeseries",
+          "title": "UCM · D requests actively loading KV",
+          "description": "D 正在加载 KV 的请求数\n\n`ucm:pd_loading_requests`。点击标题旁的链接图标查看统计口径。",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 41,
+            "w": 12,
+            "h": 7
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "min": 0,
+              "custom": {
+                "lineInterpolation": "stepAfter",
+                "lineWidth": 2,
+                "fillOpacity": 7,
+                "spanNulls": false,
+                "showPoints": "auto",
+                "pointSize": 4
+              },
+              "decimals": 0,
+              "noValue": "—",
+              "links": [
+                {
+                  "title": "指标说明 · D 正在加载 KV 的请求数",
+                  "url": "d/${__dashboard.uid}/pd?viewPanel=140&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+                  "targetBlank": false
+                }
+              ]
+            },
+            "overrides": []
+          },
+          "options": {
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            },
+            "legend": {
+              "placement": "bottom",
+              "showLegend": true,
+              "displayMode": "list"
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "sum by (pd_backend) (ucm:pd_loading_requests{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\",worker_rank=\"scheduler\"})",
+              "legendFormat": "{{pd_backend}} · 正在加载",
+              "range": true
+            }
+          ],
+          "links": [
+            {
+              "title": "指标说明 · D 正在加载 KV 的请求数",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=140&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        },
+        {
+          "id": 41,
+          "type": "timeseries",
+          "title": "UCM · Worker async task backlog (Pending load & dump)",
+          "description": "Worker 异步加载与落盘积压\n\n`ucm:pending_load_tasks`、`ucm:pending_dump_tasks`。点击标题旁的链接图标查看统计口径。",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "x": 12,
+            "y": 41,
+            "w": 12,
+            "h": 7
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "min": 0,
+              "custom": {
+                "lineInterpolation": "stepAfter",
+                "lineWidth": 2,
+                "fillOpacity": 7,
+                "spanNulls": false,
+                "showPoints": "auto",
+                "pointSize": 4
+              },
+              "decimals": 0,
+              "noValue": "—",
+              "links": [
+                {
+                  "title": "指标说明 · Worker 异步加载与落盘积压",
+                  "url": "d/${__dashboard.uid}/pd?viewPanel=141&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+                  "targetBlank": false
+                }
+              ]
+            },
+            "overrides": []
+          },
+          "options": {
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            },
+            "legend": {
+              "placement": "bottom",
+              "showLegend": true,
+              "displayMode": "list"
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "sum by (pd_backend) (ucm:pending_load_tasks{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\"})",
+              "legendFormat": "{{pd_backend}} · D 加载 · 总积压",
+              "range": true
+            },
+            {
+              "refId": "B",
+              "expr": "max by (pd_backend) (ucm:pending_load_tasks{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\"})",
+              "legendFormat": "{{pd_backend}} · D 加载 · 单卡最大值",
+              "range": true
+            },
+            {
+              "refId": "C",
+              "expr": "sum by (pd_backend) (ucm:pending_dump_tasks{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"p\"})",
+              "legendFormat": "{{pd_backend}} · P 落盘 · 总积压",
+              "range": true
+            },
+            {
+              "refId": "D",
+              "expr": "max by (pd_backend) (ucm:pending_dump_tasks{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"p\"})",
+              "legendFormat": "{{pd_backend}} · P 落盘 · 单卡最大值",
+              "range": true
+            }
+          ],
+          "links": [
+            {
+              "title": "指标说明 · Worker 异步加载与落盘积压",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=141&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "row",
+      "title": "UCM · 逻辑吞吐、前缀命中与 Worker 加载明细",
+      "id": 37,
+      "collapsed": true,
+      "gridPos": {
+        "x": 0,
+        "y": 28,
+        "w": 24,
+        "h": 1
+      },
+      "panels": [
+        {
+          "id": 42,
+          "type": "timeseries",
+          "title": "UCM · Logical KV throughput (Scheduler deduped, MiB/s)",
+          "description": "Scheduler 派发的逻辑 KV 吞吐量\n\n`ucm:scheduler_save_bytes_total`、`ucm:scheduler_load_bytes_total`。点击标题旁的链接图标查看统计口径。",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 28,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "min": 0,
+              "noValue": "—",
+              "custom": {
+                "lineWidth": 2,
+                "fillOpacity": 7,
+                "spanNulls": false,
+                "showPoints": "auto",
+                "pointSize": 4,
+                "axisLabel": "MiB/s"
+              },
+              "links": [
+                {
+                  "title": "指标说明 · Scheduler 派发的逻辑 KV 吞吐量",
+                  "url": "d/${__dashboard.uid}/pd?viewPanel=142&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+                  "targetBlank": false
+                }
+              ]
+            },
+            "overrides": []
+          },
+          "options": {
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            },
+            "legend": {
+              "placement": "bottom",
+              "showLegend": true,
+              "displayMode": "list"
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "sum by (pd_backend) (rate(ucm:scheduler_save_bytes_total{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"p\",worker_rank=\"scheduler\"}[$__rate_interval])) / 1048576",
+              "legendFormat": "{{pd_backend}} · P 保存",
+              "range": true
+            },
+            {
+              "refId": "B",
+              "expr": "sum by (pd_backend) (rate(ucm:scheduler_load_bytes_total{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\",worker_rank=\"scheduler\"}[$__rate_interval])) / 1048576",
+              "legendFormat": "{{pd_backend}} · D 加载",
+              "range": true
+            }
+          ],
+          "links": [
+            {
+              "title": "指标说明 · Scheduler 派发的逻辑 KV 吞吐量",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=142&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        },
+        {
+          "id": 43,
+          "type": "timeseries",
+          "title": "UCM · D prefix query hit mix (Request share)",
+          "description": "D 前缀查询的请求级命中占比\n\n`ucm:prefix_query_full_hit_requests_total`、`ucm:prefix_query_partial_hit_requests_total` 等。点击标题旁的链接图标查看统计口径。",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "x": 12,
+            "y": 28,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percentunit",
+              "min": 0,
+              "noValue": "—",
+              "custom": {
+                "lineWidth": 2,
+                "fillOpacity": 7,
+                "spanNulls": false,
+                "showPoints": "auto",
+                "pointSize": 4
+              },
+              "links": [
+                {
+                  "title": "指标说明 · D 前缀查询的请求级命中占比",
+                  "url": "d/${__dashboard.uid}/pd?viewPanel=143&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+                  "targetBlank": false
+                }
+              ],
+              "max": 1
+            },
+            "overrides": []
+          },
+          "options": {
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            },
+            "legend": {
+              "placement": "bottom",
+              "showLegend": true,
+              "displayMode": "list"
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "sum by (pd_backend) (rate(ucm:prefix_query_full_hit_requests_total{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\",worker_rank=\"scheduler\"}[$__rate_interval])) / (sum by (pd_backend) (rate(ucm:prefix_query_full_hit_requests_total{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\",worker_rank=\"scheduler\"}[$__rate_interval])) + sum by (pd_backend) (rate(ucm:prefix_query_partial_hit_requests_total{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\",worker_rank=\"scheduler\"}[$__rate_interval])) + sum by (pd_backend) (rate(ucm:prefix_query_miss_requests_total{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\",worker_rank=\"scheduler\"}[$__rate_interval])) > 0)",
+              "legendFormat": "{{pd_backend}} · 全命中",
+              "range": true
+            },
+            {
+              "refId": "B",
+              "expr": "sum by (pd_backend) (rate(ucm:prefix_query_partial_hit_requests_total{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\",worker_rank=\"scheduler\"}[$__rate_interval])) / (sum by (pd_backend) (rate(ucm:prefix_query_full_hit_requests_total{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\",worker_rank=\"scheduler\"}[$__rate_interval])) + sum by (pd_backend) (rate(ucm:prefix_query_partial_hit_requests_total{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\",worker_rank=\"scheduler\"}[$__rate_interval])) + sum by (pd_backend) (rate(ucm:prefix_query_miss_requests_total{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\",worker_rank=\"scheduler\"}[$__rate_interval])) > 0)",
+              "legendFormat": "{{pd_backend}} · 部分命中",
+              "range": true
+            },
+            {
+              "refId": "C",
+              "expr": "sum by (pd_backend) (rate(ucm:prefix_query_miss_requests_total{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\",worker_rank=\"scheduler\"}[$__rate_interval])) / (sum by (pd_backend) (rate(ucm:prefix_query_full_hit_requests_total{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\",worker_rank=\"scheduler\"}[$__rate_interval])) + sum by (pd_backend) (rate(ucm:prefix_query_partial_hit_requests_total{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\",worker_rank=\"scheduler\"}[$__rate_interval])) + sum by (pd_backend) (rate(ucm:prefix_query_miss_requests_total{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\",worker_rank=\"scheduler\"}[$__rate_interval])) > 0)",
+              "legendFormat": "{{pd_backend}} · 未命中",
+              "range": true
+            }
+          ],
+          "links": [
+            {
+              "title": "指标说明 · D 前缀查询的请求级命中占比",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=143&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        },
+        {
+          "id": 44,
+          "type": "timeseries",
+          "title": "UCM · Worker KV load duration (P50 / P95 / Mean, ms)",
+          "description": "D worker 的 KV 加载耗时\n\n`ucm:load_duration_bucket`、`ucm:load_duration_count` 等。点击标题旁的链接图标查看统计口径。",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 36,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "ms",
+              "min": 0,
+              "decimals": 2,
+              "noValue": "—",
+              "custom": {
+                "lineWidth": 2,
+                "fillOpacity": 7,
+                "spanNulls": false,
+                "showPoints": "always",
+                "pointSize": 4
+              },
+              "links": [
+                {
+                  "title": "指标说明 · D worker 的 KV 加载耗时",
+                  "url": "d/${__dashboard.uid}/pd?viewPanel=144&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+                  "targetBlank": false
+                }
+              ]
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byRegexp",
+                  "options": "/ · P95$/"
+                },
+                "properties": [
+                  {
+                    "id": "custom.lineStyle",
+                    "value": {
+                      "fill": "dash",
+                      "dash": [
+                        6,
+                        4
+                      ]
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          "options": {
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            },
+            "legend": {
+              "placement": "bottom",
+              "showLegend": true,
+              "displayMode": "list"
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "histogram_quantile(0.5, sum by (le, pd_backend) (rate(ucm:load_duration_bucket{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\"}[$__rate_interval]))) and on (pd_backend) (sum by (pd_backend) (rate(ucm:load_duration_count{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\"}[$__rate_interval])) > 0)",
+              "legendFormat": "{{pd_backend}} · P50",
+              "range": true
+            },
+            {
+              "refId": "B",
+              "expr": "histogram_quantile(0.95, sum by (le, pd_backend) (rate(ucm:load_duration_bucket{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\"}[$__rate_interval]))) and on (pd_backend) (sum by (pd_backend) (rate(ucm:load_duration_count{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\"}[$__rate_interval])) > 0)",
+              "legendFormat": "{{pd_backend}} · P95",
+              "range": true
+            },
+            {
+              "refId": "C",
+              "expr": "sum by (pd_backend) (rate(ucm:load_duration_sum{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\"}[$__rate_interval])) / (sum by (pd_backend) (rate(ucm:load_duration_count{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\"}[$__rate_interval])) > 0)",
+              "legendFormat": "{{pd_backend}} · 均值",
+              "range": true
+            }
+          ],
+          "links": [
+            {
+              "title": "指标说明 · D worker 的 KV 加载耗时",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=144&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        },
+        {
+          "id": 45,
+          "type": "timeseries",
+          "title": "UCM · Worker KV load rate & blocks per load",
+          "description": "D worker 加载请求速率与每次加载块数\n\n`ucm:load_requests_num_total`、`ucm:load_blocks_num_total`。点击标题旁的链接图标查看统计口径。",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "x": 12,
+            "y": 36,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "reqps",
+              "min": 0,
+              "noValue": "—",
+              "custom": {
+                "lineWidth": 2,
+                "fillOpacity": 7,
+                "spanNulls": false,
+                "showPoints": "auto",
+                "pointSize": 4,
+                "axisPlacement": "left",
+                "axisLabel": "Worker 加载请求 / 秒"
+              },
+              "links": [
+                {
+                  "title": "指标说明 · D worker 加载请求速率与每次加载块数",
+                  "url": "d/${__dashboard.uid}/pd?viewPanel=145&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+                  "targetBlank": false
+                }
+              ]
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byFrameRefID",
+                  "options": "B"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "suffix: 块/请求"
+                  },
+                  {
+                    "id": "custom.axisPlacement",
+                    "value": "right"
+                  },
+                  {
+                    "id": "custom.axisLabel",
+                    "value": "块 / Worker 加载请求"
+                  }
+                ]
+              }
+            ]
+          },
+          "options": {
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            },
+            "legend": {
+              "placement": "bottom",
+              "showLegend": true,
+              "displayMode": "list"
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "sum by (pd_backend) (rate(ucm:load_requests_num_total{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\"}[$__rate_interval]))",
+              "legendFormat": "{{pd_backend}} · 加载请求速率",
+              "range": true
+            },
+            {
+              "refId": "B",
+              "expr": "sum by (pd_backend) (rate(ucm:load_blocks_num_total{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\"}[$__rate_interval])) / (sum by (pd_backend) (rate(ucm:load_requests_num_total{pd_backend=~\"$backend\",job=~\"$job\",pd_role=\"d\"}[$__rate_interval])) > 0)",
+              "legendFormat": "{{pd_backend}} · 平均块数 / 加载请求",
+              "range": true
+            }
+          ],
+          "links": [
+            {
+              "title": "指标说明 · D worker 加载请求速率与每次加载块数",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=145&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
         }
       ]
     },
@@ -1622,7 +3937,7 @@
       "collapsed": true,
       "gridPos": {
         "x": 0,
-        "y": 27,
+        "y": 29,
         "w": 24,
         "h": 1
       },
@@ -1638,7 +3953,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 28,
+            "y": 29,
             "w": 12,
             "h": 8
           },
@@ -1712,7 +4027,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 28,
+            "y": 29,
             "w": 12,
             "h": 8
           },
@@ -1788,7 +4103,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 36,
+            "y": 37,
             "w": 12,
             "h": 7
           },
@@ -1858,7 +4173,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 36,
+            "y": 37,
             "w": 12,
             "h": 7
           },
@@ -1930,7 +4245,7 @@
       "collapsed": true,
       "gridPos": {
         "x": 0,
-        "y": 28,
+        "y": 30,
         "w": 24,
         "h": 1
       },
@@ -1946,7 +4261,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 29,
+            "y": 30,
             "w": 24,
             "h": 4
           },
@@ -2068,7 +4383,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 33,
+            "y": 34,
             "w": 12,
             "h": 8
           },
@@ -2181,7 +4496,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 33,
+            "y": 34,
             "w": 12,
             "h": 8
           },
@@ -2264,7 +4579,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 41,
+            "y": 42,
             "w": 12,
             "h": 8
           },
@@ -2353,7 +4668,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 41,
+            "y": 42,
             "w": 12,
             "h": 8
           },
@@ -2458,7 +4773,7 @@
       "collapsed": true,
       "gridPos": {
         "x": 0,
-        "y": 29,
+        "y": 31,
         "w": 24,
         "h": 1
       },
@@ -2469,7 +4784,7 @@
           "title": "指标说明 · 流式首 token 耗时 · TTFT P95",
           "gridPos": {
             "x": 0,
-            "y": 30,
+            "y": 31,
             "w": 12,
             "h": 9
           },
@@ -2491,7 +4806,7 @@
           "title": "指标说明 · 发 D 到首 token · P95",
           "gridPos": {
             "x": 12,
-            "y": 30,
+            "y": 31,
             "w": 12,
             "h": 9
           },
@@ -2513,7 +4828,7 @@
           "title": "指标说明 · Prefill HTTP 耗时 · P95",
           "gridPos": {
             "x": 0,
-            "y": 39,
+            "y": 40,
             "w": 12,
             "h": 9
           },
@@ -2535,7 +4850,7 @@
           "title": "指标说明 · P 回包到发 D · P95",
           "gridPos": {
             "x": 12,
-            "y": 39,
+            "y": 40,
             "w": 12,
             "h": 9
           },
@@ -2557,7 +4872,7 @@
           "title": "指标说明 · 逻辑请求完成速率 · 按结局",
           "gridPos": {
             "x": 0,
-            "y": 48,
+            "y": 49,
             "w": 12,
             "h": 9
           },
@@ -2579,7 +4894,7 @@
           "title": "指标说明 · 未成功逻辑请求占比",
           "gridPos": {
             "x": 12,
-            "y": 48,
+            "y": 49,
             "w": 12,
             "h": 9
           },
@@ -2601,7 +4916,7 @@
           "title": "指标说明 · Prefill prompt token 来源 · P 端占比",
           "gridPos": {
             "x": 0,
-            "y": 57,
+            "y": 58,
             "w": 12,
             "h": 9
           },
@@ -2623,7 +4938,7 @@
           "title": "指标说明 · Decode prompt token 来源 · D 端占比",
           "gridPos": {
             "x": 12,
-            "y": 57,
+            "y": 58,
             "w": 12,
             "h": 9
           },
@@ -2645,7 +4960,7 @@
           "title": "指标说明 · 当前排队请求数 · P / D",
           "gridPos": {
             "x": 0,
-            "y": 66,
+            "y": 67,
             "w": 12,
             "h": 9
           },
@@ -2667,7 +4982,7 @@
           "title": "指标说明 · 请求首次调度等待 · P / D",
           "gridPos": {
             "x": 12,
-            "y": 66,
+            "y": 67,
             "w": 12,
             "h": 9
           },
@@ -2689,7 +5004,7 @@
           "title": "指标说明 · KV 交接耗时 P50",
           "gridPos": {
             "x": 0,
-            "y": 75,
+            "y": 76,
             "w": 12,
             "h": 9
           },
@@ -2711,7 +5026,7 @@
           "title": "指标说明 · KV 交接耗时 P95",
           "gridPos": {
             "x": 12,
-            "y": 75,
+            "y": 76,
             "w": 12,
             "h": 9
           },
@@ -2733,7 +5048,7 @@
           "title": "指标说明 · KV 交接耗时 P99",
           "gridPos": {
             "x": 0,
-            "y": 84,
+            "y": 85,
             "w": 12,
             "h": 9
           },
@@ -2755,7 +5070,7 @@
           "title": "指标说明 · 有效交接样本数（所选时段）",
           "gridPos": {
             "x": 12,
-            "y": 84,
+            "y": 85,
             "w": 12,
             "h": 9
           },
@@ -2777,7 +5092,7 @@
           "title": "指标说明 · 无交接耗时样本的原因（所选时段）",
           "gridPos": {
             "x": 0,
-            "y": 93,
+            "y": 94,
             "w": 12,
             "h": 9
           },
@@ -2799,7 +5114,7 @@
           "title": "指标说明 · D 正在等待共享 KV 的请求数",
           "gridPos": {
             "x": 12,
-            "y": 93,
+            "y": 94,
             "w": 12,
             "h": 9
           },
@@ -2821,7 +5136,7 @@
           "title": "指标说明 · D 推迟调度后的平均等待时间",
           "gridPos": {
             "x": 0,
-            "y": 102,
+            "y": 103,
             "w": 12,
             "h": 9
           },
@@ -2843,7 +5158,7 @@
           "title": "指标说明 · D 查询到外部 KV 可用的 P95",
           "gridPos": {
             "x": 12,
-            "y": 102,
+            "y": 103,
             "w": 12,
             "h": 9
           },
@@ -2865,7 +5180,7 @@
           "title": "指标说明 · 多卡 KV 就绪时间差",
           "gridPos": {
             "x": 0,
-            "y": 111,
+            "y": 112,
             "w": 12,
             "h": 9
           },
@@ -2887,7 +5202,7 @@
           "title": "指标说明 · UCM Store 读写任务耗时 P95",
           "gridPos": {
             "x": 12,
-            "y": 111,
+            "y": 112,
             "w": 12,
             "h": 9
           },
@@ -2909,7 +5224,7 @@
           "title": "指标说明 · 成功搬运的 KV 数据速率",
           "gridPos": {
             "x": 0,
-            "y": 120,
+            "y": 121,
             "w": 12,
             "h": 9
           },
@@ -2931,7 +5246,7 @@
           "title": "指标说明 · UCM Store 成功任务速率",
           "gridPos": {
             "x": 12,
-            "y": 120,
+            "y": 121,
             "w": 12,
             "h": 9
           },
@@ -2953,7 +5268,7 @@
           "title": "指标说明 · UCM Store 每个成功任务的平均数据量",
           "gridPos": {
             "x": 0,
-            "y": 129,
+            "y": 130,
             "w": 12,
             "h": 9
           },
@@ -2975,7 +5290,7 @@
           "title": "指标说明 · D worker 的 TE 采集覆盖",
           "gridPos": {
             "x": 12,
-            "y": 129,
+            "y": 130,
             "w": 12,
             "h": 9
           },
@@ -2997,7 +5312,7 @@
           "title": "指标说明 · D 端成功读任务耗时",
           "gridPos": {
             "x": 0,
-            "y": 138,
+            "y": 139,
             "w": 12,
             "h": 9
           },
@@ -3019,7 +5334,7 @@
           "title": "指标说明 · D 端成功读任务大小",
           "gridPos": {
             "x": 12,
-            "y": 138,
+            "y": 139,
             "w": 12,
             "h": 9
           },
@@ -3041,7 +5356,7 @@
           "title": "指标说明 · D 端读任务完成速率",
           "gridPos": {
             "x": 0,
-            "y": 147,
+            "y": 148,
             "w": 12,
             "h": 9
           },
@@ -3063,7 +5378,7 @@
           "title": "指标说明 · D 端读任务失败与超时速率",
           "gridPos": {
             "x": 12,
-            "y": 147,
+            "y": 148,
             "w": 12,
             "h": 9
           },
@@ -3075,6 +5390,556 @@
             {
               "title": "查看原图 · D read failures and timeouts",
               "url": "d/${__dashboard.uid}/pd?viewPanel=22&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "id": 138,
+          "title": "指标说明 · D 本机 KV 加载耗时",
+          "gridPos": {
+            "x": 0,
+            "y": 157,
+            "w": 12,
+            "h": 9
+          },
+          "options": {
+            "mode": "markdown",
+            "content": "**原面板**　UCM · D local KV load latency (P50 / P95 / Mean)\n\n**采集端**　D 端 vLLM API　`/metrics`，D scheduler\n\n### 统计口径\n\nD scheduler 用本机单调时钟，从派发加载计到收齐参与 rank 的就绪回报。至少一个 rank 实际加载 KV，且本次加载成功完成时，每个请求记一个样本。缺少 P 端时间戳或两端时钟倒挂仍可计时。按后端合并滚动窗口内的桶估算 P50、P95，用总秒数增速除以样本数增速得到均值。无样本时留空。\n\n### 指标与 Prometheus 序列\n\n| 图例或计算项 | 原始序列 |\n| --- | --- |\n| P50、P95 | `ucm:pd_kv_load_seconds_bucket` |\n| 均值 | `ucm:pd_kv_load_seconds_sum`、`ucm:pd_kv_load_seconds_count` |\n"
+          },
+          "links": [
+            {
+              "title": "查看原图 · UCM · D local KV load latency (P50 / P95 / Mean)",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=38&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "id": 139,
+          "title": "指标说明 · P 端等待保存 KV 的耗时",
+          "gridPos": {
+            "x": 12,
+            "y": 157,
+            "w": 12,
+            "h": 9
+          },
+          "options": {
+            "mode": "markdown",
+            "content": "**原面板**　UCM · P prefill save wait (P95 / Mean)\n\n**采集端**　P 端 vLLM API　`/metrics`，P scheduler\n\n### 统计口径\n\nP worker 记录为请求等待 KV 保存完成时实际阻塞的秒数。每个调度步取参与 rank 的最大等待，再跨步相加，请求结束时由 scheduler 上报一个样本。异步保存已完成且没有阻塞时，样本为零。按后端合并滚动窗口内的桶估算 P95，均值按请求样本数加权。无样本时留空。\n\n### 指标与 Prometheus 序列\n\n| 图例或计算项 | 原始序列 |\n| --- | --- |\n| P95 | `ucm:pd_prefill_save_wait_seconds_bucket` |\n| 均值 | `ucm:pd_prefill_save_wait_seconds_sum`、`ucm:pd_prefill_save_wait_seconds_count` |\n"
+          },
+          "links": [
+            {
+              "title": "查看原图 · UCM · P prefill save wait (P95 / Mean)",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=39&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "id": 140,
+          "title": "指标说明 · D 正在加载 KV 的请求数",
+          "gridPos": {
+            "x": 0,
+            "y": 166,
+            "w": 12,
+            "h": 9
+          },
+          "options": {
+            "mode": "markdown",
+            "content": "**原面板**　UCM · D requests actively loading KV\n\n**采集端**　D 端 vLLM API　`/metrics`，D scheduler\n\n### 统计口径\n\nD scheduler 派发 KV 加载时将请求计入，收齐回报或遇到失败、超时、取消、抢占时移出。每个请求占一个位置，与参与的 rank 数无关。曲线按后端汇总各 scheduler 在抓取时刻的当前值。仍在等待共享 KV 可见的请求可在「D requests waiting for shared KV」查看。\n\n### 指标与 Prometheus 序列\n\n`ucm:pd_loading_requests`"
+          },
+          "links": [
+            {
+              "title": "查看原图 · UCM · D requests actively loading KV",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=40&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "id": 141,
+          "title": "指标说明 · Worker 异步加载与落盘积压",
+          "gridPos": {
+            "x": 12,
+            "y": 166,
+            "w": 12,
+            "h": 9
+          },
+          "options": {
+            "mode": "markdown",
+            "content": "**原面板**　UCM · Worker async task backlog (Pending load & dump)\n\n**采集端**　D、P 端 vLLM API　`/metrics`，各 worker rank\n\n### 统计口径\n\nD 端上报待完成的异步加载任务数，P 端上报待完成的异步落盘任务数。每一类各画两条曲线，总数为同一后端各 worker 当前值之和，最大值为本次抓取中积压最多的单个 worker 的任务数。总数回到零表示采样时该类队列已排空，两次抓取之间完成的任务可能不会出现在曲线上。\n\n### 指标与 Prometheus 序列\n\n| 图例或计算项 | 原始序列 |\n| --- | --- |\n| D 加载总数、单 worker 最大值 | `ucm:pending_load_tasks` |\n| P 落盘总数、单 worker 最大值 | `ucm:pending_dump_tasks` |\n"
+          },
+          "links": [
+            {
+              "title": "查看原图 · UCM · Worker async task backlog (Pending load & dump)",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=41&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "id": 142,
+          "title": "指标说明 · Scheduler 派发的逻辑 KV 吞吐量",
+          "gridPos": {
+            "x": 0,
+            "y": 175,
+            "w": 12,
+            "h": 9
+          },
+          "options": {
+            "mode": "markdown",
+            "content": "**原面板**　UCM · Logical KV throughput (Scheduler deduped, MiB/s)\n\n**采集端**　P、D 端 vLLM API　`/metrics`，各端 scheduler\n\n### 统计口径\n\nP 统计派发保存的逻辑 KV 字节，D 统计派发加载的逻辑 KV 字节。共享 MLA 只计一份，GQA 按独立 KV 分片计，HLA 按请求和组去重。按后端汇总滚动窗口内的字节增速，再除以 1,048,576，单位为 MiB/s。可与「Completed KV payload (MiB/s)」对照，查看同一窗口派发量与 Store 完成量的差异。\n\n### 指标与 Prometheus 序列\n\n| 图例或计算项 | 原始序列 |\n| --- | --- |\n| P 逻辑保存 | `ucm:scheduler_save_bytes_total` |\n| D 逻辑加载 | `ucm:scheduler_load_bytes_total` |\n"
+          },
+          "links": [
+            {
+              "title": "查看原图 · UCM · Logical KV throughput (Scheduler deduped, MiB/s)",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=42&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "id": 143,
+          "title": "指标说明 · D 前缀查询的请求级命中占比",
+          "gridPos": {
+            "x": 12,
+            "y": 175,
+            "w": 12,
+            "h": 9
+          },
+          "options": {
+            "mode": "markdown",
+            "content": "**原面板**　UCM · D prefix query hit mix (Request share)\n\n**采集端**　D 端 vLLM API　`/metrics`，D scheduler\n\n### 统计口径\n\n每个请求在前缀查询有最终结果时分类一次，等待共享 KV 期间的重复查询不增加计数。有外部命中且本地与外部命中合计覆盖全部可复用的对齐前缀，计全命中。有外部命中但覆盖不足，计部分命中。外部命中为零，计未命中（包括仅靠本地 HBM 命中的请求）。各类按后端的请求增速除以三类增速之和，合计 100%。无查询时留空。\n\n### 指标与 Prometheus 序列\n\n| 图例或计算项 | 原始序列 |\n| --- | --- |\n| 全命中 | `ucm:prefix_query_full_hit_requests_total` |\n| 部分命中 | `ucm:prefix_query_partial_hit_requests_total` |\n| 外部未命中 | `ucm:prefix_query_miss_requests_total` |\n"
+          },
+          "links": [
+            {
+              "title": "查看原图 · UCM · D prefix query hit mix (Request share)",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=43&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "id": 144,
+          "title": "指标说明 · D worker 的 KV 加载耗时",
+          "gridPos": {
+            "x": 0,
+            "y": 184,
+            "w": 12,
+            "h": 9
+          },
+          "options": {
+            "mode": "markdown",
+            "content": "**原面板**　UCM · Worker KV load duration (P50 / P95 / Mean, ms)\n\n**采集端**　D 端 vLLM API　`/metrics`，各 worker rank\n\n### 统计口径\n\n每个样本来自一个 worker。Direct 同步路径记录本步加载耗时，异步路径记录单个任务从提交到完成的耗时。HLA LayerWise 从首层提交计到末次等待完成，仅在有请求完整加载时记录。按后端合并各 worker 的滚动桶估算 P50、P95，用总耗时增速除以样本数增速得到均值。原始桶和图上读数均为毫秒，无样本时留空。\n\n### 指标与 Prometheus 序列\n\n| 图例或计算项 | 原始序列 |\n| --- | --- |\n| P50、P95 | `ucm:load_duration_bucket` |\n| 均值 | `ucm:load_duration_sum`、`ucm:load_duration_count` |\n"
+          },
+          "links": [
+            {
+              "title": "查看原图 · UCM · Worker KV load duration (P50 / P95 / Mean, ms)",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=44&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "id": 145,
+          "title": "指标说明 · D worker 加载请求速率与每次加载块数",
+          "gridPos": {
+            "x": 12,
+            "y": 184,
+            "w": 12,
+            "h": 9
+          },
+          "options": {
+            "mode": "markdown",
+            "content": "**原面板**　UCM · Worker KV load rate & blocks per load\n\n**采集端**　D 端 vLLM API　`/metrics`，各 worker rank\n\n### 统计口径\n\n左轴为同一后端各 worker 成功加载的请求数增速之和（req/s）。一个引擎请求若由四个 TP worker 分别成功加载，左轴累计四次。右轴用各 worker 加载块数的总增速除以成功加载请求数的总增速，单位为块/次 worker 加载。某个 worker 完成的加载越多，其对均值的权重越大。分母为零时右轴留空。\n\n### 指标与 Prometheus 序列\n\n| 图例或计算项 | 原始序列 |\n| --- | --- |\n| 左轴请求速率与右轴分母 | `ucm:load_requests_num_total` |\n| 右轴分子 | `ucm:load_blocks_num_total` |\n"
+          },
+          "links": [
+            {
+              "title": "查看原图 · UCM · Worker KV load rate & blocks per load",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=45&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "id": 147,
+          "title": "指标说明 · 首 token 三段均值与 UCM 可见、加载耗时占比",
+          "gridPos": {
+            "x": 0,
+            "y": 193,
+            "w": 12,
+            "h": 9
+          },
+          "options": {
+            "mode": "markdown",
+            "content": "**原面板**　Joint · TTFT mean breakdown & UCM share of D first token\n\n**采集端**　共用 proxy 与 UCM D 端 vLLM API 的 `/metrics`\n\n### 统计口径\n\n左轴分别计算 P HTTP、首次 P 回包到首次发送 D、发送 D 到首个生成 token 的窗口均值（秒），只取 `outcome=\"success\"` 的单序列请求。前两段可包含非流式请求，第三段只含出现生成输出的流式请求。比较三条均值可定位变慢的阶段，混合流量下不能把它们直接相加当作实测 TTFT。\n\n右轴把 D 首次查询到 KV 可见、派发加载到收齐就绪回报的两个均值相加，再除以 proxy 的 D 到首 token 均值。窗口内各段均需有样本，UCM 须有实际外部加载，分母须为正。三组样本独立统计，引擎计时边界还可能略有重叠，读数可以超过 100%。\n\n### 指标与 Prometheus 序列\n\n| 图例或计算项 | 原始序列 |\n| --- | --- |\n| P HTTP 均值 | `pd_proxy_prefill_http_seconds_sum`、`pd_proxy_prefill_http_seconds_count` |\n| P 回包到发送 D 均值 | `pd_proxy_p_response_to_d_send_seconds_sum`、`pd_proxy_p_response_to_d_send_seconds_count` |\n| D 到首 token 均值、右轴分母 | `pd_proxy_d_send_to_first_token_seconds_sum`、`pd_proxy_d_send_to_first_token_seconds_count` |\n| D 查询到可见均值 | `ucm:pd_visibility_wait_seconds_sum`、`ucm:pd_visibility_wait_seconds_count` |\n| D 本机加载均值 | `ucm:pd_kv_load_seconds_sum`、`ucm:pd_kv_load_seconds_count` |\n"
+          },
+          "links": [
+            {
+              "title": "查看原图 · Joint · TTFT mean breakdown & UCM share of D first token",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=47&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "id": 148,
+          "title": "指标说明 · D 加载带宽与生成间隔 P95",
+          "gridPos": {
+            "x": 12,
+            "y": 193,
+            "w": 12,
+            "h": 9
+          },
+          "options": {
+            "mode": "markdown",
+            "content": "**原面板**　Joint · D KV load bandwidth vs Decode ITL (P95)\n\n**采集端**　D 端 vLLM API 的 `/metrics` 与 Mooncake D worker 的独立 TE 指标端点\n\n### 统计口径\n\n左轴合并同一后端 D 引擎的生成间隔直方图，估算窗口 P95，秒换算为毫秒。右轴取 UCM Store 成功加载、Mooncake TE 成功读取的字节增速，各自换算为 MiB/s。带宽冲高与 ITL 尖刺同时出现时，可在相近的请求并发和输出负载下比较两者。同步变化是排查搬运干扰的线索，单凭这两条曲线无法区分设备拷贝、网络争用或调度影响。\n\n### 指标与 Prometheus 序列\n\n| 图例或计算项 | 原始序列 |\n| --- | --- |\n| D ITL P95 | `vllm:inter_token_latency_seconds_bucket`、`vllm:inter_token_latency_seconds_count` |\n| UCM D 加载带宽 | `ucm:store_load_completed_bytes_total` |\n| Mooncake D 读取带宽 | `mooncake_te_read_bytes_total` |\n"
+          },
+          "links": [
+            {
+              "title": "查看原图 · Joint · D KV load bandwidth vs Decode ITL (P95)",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=48&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "id": 149,
+          "title": "指标说明 · P 保存阻塞、落盘积压与 Prefill HTTP P95",
+          "gridPos": {
+            "x": 0,
+            "y": 202,
+            "w": 12,
+            "h": 9
+          },
+          "options": {
+            "mode": "markdown",
+            "content": "**原面板**　Joint · P save backpressure vs Prefill HTTP (P95)\n\n**采集端**　共用 proxy 与 UCM P 端 vLLM API 的 `/metrics`，保存等待由 scheduler 上报，队列由 worker 上报\n\n### 统计口径\n\n左轴并列两种请求耗时 P95（秒）。proxy 的 P HTTP 样本累计该逻辑请求各次 P 调用耗时。UCM 保存等待样本只累计实际阻塞，各步取参与 rank 的最大值。右轴取本次抓取中积压最多的 P worker 的待落盘任务数。积压持续上升且保存等待与 HTTP 耗时一同拉长时，可优先检查保存路径。两个 P95 来自各自的样本，不能相减来估算 P 计算耗时。\n\n### 指标与 Prometheus 序列\n\n| 图例或计算项 | 原始序列 |\n| --- | --- |\n| P HTTP P95 | `pd_proxy_prefill_http_seconds_bucket`、`pd_proxy_prefill_http_seconds_count` |\n| 保存阻塞 P95 | `ucm:pd_prefill_save_wait_seconds_bucket`、`ucm:pd_prefill_save_wait_seconds_count` |\n| 单 worker 最大积压 | `ucm:pending_dump_tasks` |\n"
+          },
+          "links": [
+            {
+              "title": "查看原图 · Joint · P save backpressure vs Prefill HTTP (P95)",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=49&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "id": 150,
+          "title": "指标说明 · D 加载并发、单卡积压与加载慢尾",
+          "gridPos": {
+            "x": 12,
+            "y": 202,
+            "w": 12,
+            "h": 9
+          },
+          "options": {
+            "mode": "markdown",
+            "content": "**原面板**　Joint · D load concurrency & backlog vs load latency\n\n**采集端**　UCM D 端 vLLM API 的 `/metrics`，scheduler 的请求计时与 worker 的异步任务数\n\n### 统计口径\n\n左轴按后端分别估算 D 本机请求加载耗时和多卡就绪时间差的 P95（秒）。就绪时间差只在有效交接且至少两个 rank 实际加载时有样本，单卡场景可留空。右轴同时看全部 scheduler 正在加载的请求总数、积压最多的单个 worker 的加载任务数。相似负载下，并发升高时若加载延迟和积压一起上升，可进一步检查带宽；就绪时间差也变大时，可查慢 rank 或分片不均。\n\n### 指标与 Prometheus 序列\n\n| 图例或计算项 | 原始序列 |\n| --- | --- |\n| D 加载 P95 | `ucm:pd_kv_load_seconds_bucket`、`ucm:pd_kv_load_seconds_count` |\n| 多卡就绪时间差 P95 | `ucm:pd_worker_ready_spread_seconds_bucket`、`ucm:pd_worker_ready_spread_seconds_count` |\n| 活跃加载请求 | `ucm:pd_loading_requests` |\n| 单 worker 最大积压 | `ucm:pending_load_tasks` |\n"
+          },
+          "links": [
+            {
+              "title": "查看原图 · Joint · D load concurrency & backlog vs load latency",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=50&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "id": 151,
+          "title": "指标说明 · P/D 搬运放大比与 D 有效逻辑加载带宽",
+          "gridPos": {
+            "x": 0,
+            "y": 211,
+            "w": 12,
+            "h": 9
+          },
+          "options": {
+            "mode": "markdown",
+            "content": "**原面板**　Joint · Store/logical KV amplification & effective load BW\n\n**采集端**　UCM P、D 端 vLLM API 的 `/metrics`，Store 完成计数与 scheduler 的逻辑字节、加载耗时\n\n### 统计口径\n\n左轴分别用 D 成功读取、P 成功写出的 Store 字节增速，除以对应 scheduler 派发的去重逻辑字节增速（倍）。Store 计数覆盖实际完成的 KV 载荷；磁盘扇区和链路协议开销需另行测量。派发与完成可能落在不同窗口，短窗比值可小于 1。\n\n右轴把 D 逻辑加载字节增速除以成功请求加载秒数的增速，再换算为 MiB/s。读数是窗口估计，字节和耗时覆盖同一批请求时，相当于按每个请求的加载时长加权的带宽。并发请求的耗时会分别累计。分母为零时对应曲线留空。\n\n### 指标与 Prometheus 序列\n\n| 图例或计算项 | 原始序列 |\n| --- | --- |\n| D Store / 逻辑读取 | `ucm:store_load_completed_bytes_total`、`ucm:scheduler_load_bytes_total` |\n| P Store / 逻辑写出 | `ucm:store_dump_completed_bytes_total`、`ucm:scheduler_save_bytes_total` |\n| D 有效带宽分母 | `ucm:pd_kv_load_seconds_sum` |\n"
+          },
+          "links": [
+            {
+              "title": "查看原图 · Joint · Store/logical KV amplification & effective load BW",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=51&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "id": 152,
+          "title": "指标说明 · P/D 缓存水位、运行并发与可见性等待",
+          "gridPos": {
+            "x": 12,
+            "y": 211,
+            "w": 12,
+            "h": 9
+          },
+          "options": {
+            "mode": "markdown",
+            "content": "**原面板**　Joint · P/D capacity balance (KV cache, running, waiting & visibility)\n\n**采集端**　P、D 端 vLLM API 的 `/metrics`，D 端共享 KV 等待由 UCM scheduler 上报\n\n### 统计口径\n\n左轴按后端和 P/D 角色对各引擎 KV 缓存使用率取算术平均，1 表示 100%。右轴分别汇总两端正在运行和等候调度的请求数，另画 D 因共享 KV 尚未可见而推迟调度的请求总数。可见性等待与 D 排队人数可能重叠。D 水位持续偏高并伴随排队时，检查 D 容量；若水位仍低而可见性等待上升，可检查 P 保存和共享 KV 可见时间。\n\n### 指标与 Prometheus 序列\n\n| 图例或计算项 | 原始序列 |\n| --- | --- |\n| 引擎平均水位 | `vllm:kv_cache_usage_perc` |\n| 运行中 | `vllm:num_requests_running` |\n| 等待中 | `vllm:num_requests_waiting` |\n| D 共享 KV 等待 | `ucm:pd_visibility_waiting_requests` |\n"
+          },
+          "links": [
+            {
+              "title": "查看原图 · Joint · P/D capacity balance (KV cache, running, waiting & visibility)",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=52&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "id": 153,
+          "title": "指标说明 · D 端生成间隔 ITL 的 P50、P95 与 P99",
+          "gridPos": {
+            "x": 0,
+            "y": 220,
+            "w": 12,
+            "h": 9
+          },
+          "options": {
+            "mode": "markdown",
+            "content": "**原面板**　Decode inter-token latency · ITL (P50 / P95 / P99)\n\n**采集端**　D 端 vLLM API　`/metrics`\n\n### 统计口径\n\nvLLM 在首个 token 之后记录同一请求相邻生成输出的引擎时间间隔。按后端合并 D 引擎在滚动窗口内的直方图桶，估算 P50、P95、P99，再从秒换算为毫秒。P50 平稳而 P99 拉长时，说明较慢的一部分生成间隔在变长。首 token 的响应延迟另见 TTFT 面板，没有后续生成间隔的窗口留空。\n\n### 指标与 Prometheus 序列\n\n| 图例或计算项 | 原始序列 |\n| --- | --- |\n| 三条 ITL 分位数 | `vllm:inter_token_latency_seconds_bucket`、`vllm:inter_token_latency_seconds_count` |\n"
+          },
+          "links": [
+            {
+              "title": "查看原图 · Decode inter-token latency · ITL (P50 / P95 / P99)",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=53&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "id": 154,
+          "title": "指标说明 · P 提示 token 吞吐与 D 生成 token 吞吐",
+          "gridPos": {
+            "x": 12,
+            "y": 220,
+            "w": 12,
+            "h": 9
+          },
+          "options": {
+            "mode": "markdown",
+            "content": "**原面板**　P/D token throughput (Prefill prompt & Decode generation, tok/s)\n\n**采集端**　P、D 端 vLLM API　`/metrics`\n\n### 统计口径\n\n两条曲线分别汇总同一后端 P 端处理的提示 token 和 D 端生成 token 的每秒增量。P 的提示 token 可由本地计算、缓存命中或外部 KV 提供，来源拆分见面板 27。比较不同 P/D 配比时应对齐输入和输出长度，两个阶段每个请求需要处理的 token 数通常不同。\n\n### 指标与 Prometheus 序列\n\n| 图例或计算项 | 原始序列 |\n| --- | --- |\n| P 提示 token/s | `vllm:prompt_tokens_total` |\n| D 生成 token/s | `vllm:generation_tokens_total` |\n"
+          },
+          "links": [
+            {
+              "title": "查看原图 · P/D token throughput (Prefill prompt & Decode generation, tok/s)",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=54&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "id": 155,
+          "title": "指标说明 · P/D KV 缓存水位与请求抢占速率",
+          "gridPos": {
+            "x": 0,
+            "y": 229,
+            "w": 12,
+            "h": 9
+          },
+          "options": {
+            "mode": "markdown",
+            "content": "**原面板**　KV cache usage & preemption rate at P and D\n\n**采集端**　P、D 端 vLLM API　`/metrics`\n\n### 统计口径\n\n左轴分别对每个后端的 P 和 D 引擎 KV 缓存使用率取算术平均，1 表示引擎为 KV 划出的容量已用满。右轴按相同分组汇总抢占事件的每秒增量，同一请求反复抢占会产生多个事件。水位接近上限且抢占持续出现时，可结合排队数排查该侧缓存容量；平均水位也可能掩盖个别引擎的热点。\n\n### 指标与 Prometheus 序列\n\n| 图例或计算项 | 原始序列 |\n| --- | --- |\n| KV 缓存水位 | `vllm:kv_cache_usage_perc` |\n| 抢占事件/s | `vllm:num_preemptions_total` |\n"
+          },
+          "links": [
+            {
+              "title": "查看原图 · KV cache usage & preemption rate at P and D",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=55&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "id": 156,
+          "title": "指标说明 · P/D 正在执行的请求并发数",
+          "gridPos": {
+            "x": 12,
+            "y": 229,
+            "w": 12,
+            "h": 9
+          },
+          "options": {
+            "mode": "markdown",
+            "content": "**原面板**　Requests running at P and D\n\n**采集端**　P、D 端 vLLM API　`/metrics`\n\n### 统计口径\n\n各 vLLM 引擎上报当前处于执行批次中的请求数。每个采样点按后端和 P/D 角色求和，P 与 D 分别显示。固定负载下，一侧运行中请求数维持在平台值且该侧排队持续增长时，可结合 token 吞吐和缓存水位判断是否已接近服务上限。\n\n### 指标与 Prometheus 序列\n\n| 图例或计算项 | 原始序列 |\n| --- | --- |\n| P/D 运行中请求 | `vllm:num_requests_running` |\n"
+          },
+          "links": [
+            {
+              "title": "查看原图 · Requests running at P and D",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=56&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "id": 157,
+          "title": "指标说明 · D 异步 KV 加载各阶段的等待请求数",
+          "gridPos": {
+            "x": 0,
+            "y": 238,
+            "w": 12,
+            "h": 9
+          },
+          "options": {
+            "mode": "markdown",
+            "content": "**原面板**　D async KV fetch · Waiting requests by stage\n\n**采集端**　D 端 vLLM API　`/metrics`，异步 KV consumer\n\n### 统计口径\n\n每个采样点按后端、阶段汇总 D 引擎的等待请求。waiting_to_start 表示需要异步加载且尚未开始，in_progress 表示已开始且引擎尚未收到完成通知，completed_waiting 表示 KV 已到齐、请求还在等待进入运行。第三段持续积压时，对照各 D 副本的排队和 KV 水位。同步加载不经过这三个阶段。仅支持该指标的 vLLM KV consumer 会导出相应序列，缺少序列时面板留空。\n\n### 指标与 Prometheus 序列\n\n| 图例或计算项 | 原始序列 |\n| --- | --- |\n| 各异步加载阶段 | `vllm:num_requests_kv_fetch_by_stage` |\n"
+          },
+          "links": [
+            {
+              "title": "查看原图 · D async KV fetch · Waiting requests by stage",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=57&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "id": 158,
+          "title": "指标说明 · P 输入和 D 实际输出的请求长度分布",
+          "gridPos": {
+            "x": 12,
+            "y": 238,
+            "w": 12,
+            "h": 9
+          },
+          "options": {
+            "mode": "markdown",
+            "content": "**原面板**　Request lengths · P input & D generated tokens (P50 / P95)\n\n**采集端**　P、D 端 vLLM API　`/metrics`\n\n### 统计口径\n\n每个后端分别合并 P 已结束的引擎请求的 prompt token 桶、D 已结束的引擎请求的实际生成 token 桶。P50 和 P95 按当前滚动窗口估算，单位为 token/请求。D 侧采集引擎实际生成的数量，与请求指定的最大长度可能不同。同一阶段内不重复计各 TP rank。两边按各自结束的请求取样，样本不作逐请求配对。无样本的分位数留空。\n\n### 指标与 Prometheus 序列\n\n| 图例或计算项 | 原始序列 |\n| --- | --- |\n| P 输入 | `vllm:request_prompt_tokens_bucket`、`vllm:request_prompt_tokens_count` |\n| D 实际输出 | `vllm:request_generation_tokens_bucket`、`vllm:request_generation_tokens_count` |\n"
+          },
+          "links": [
+            {
+              "title": "查看原图 · Request lengths · P input & D generated tokens (P50 / P95)",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=58&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "id": 159,
+          "title": "指标说明 · 各 P/D 副本的排队请求数",
+          "gridPos": {
+            "x": 0,
+            "y": 247,
+            "w": 12,
+            "h": 9
+          },
+          "options": {
+            "mode": "markdown",
+            "content": "**原面板**　Waiting requests per P/D replica\n\n**采集端**　P、D 端各 vLLM API　`/metrics`\n\n### 统计口径\n\n每条曲线取一个引擎当前的等待请求数。图例保留部署 job、后端、角色、抓取实例 instance 和 engine，可对照面板 60 找到排队最多的副本。一个 API 可能汇总多个 DP 引擎，应保留 engine 维度并只抓取每份独立 registry 一次。旧版本若缺少 engine 标签，只能按实际导出的实例粒度观察。\n\n### 指标与 Prometheus 序列\n\n| 图例或计算项 | 原始序列 |\n| --- | --- |\n| 排队请求 | `vllm:num_requests_waiting` |\n"
+          },
+          "links": [
+            {
+              "title": "查看原图 · Waiting requests per P/D replica",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=59&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "id": 160,
+          "title": "指标说明 · 各 P/D 副本的 KV Cache 水位",
+          "gridPos": {
+            "x": 12,
+            "y": 247,
+            "w": 12,
+            "h": 9
+          },
+          "options": {
+            "mode": "markdown",
+            "content": "**原面板**　KV cache usage per P/D replica\n\n**采集端**　P、D 端各 vLLM API　`/metrics`\n\n### 统计口径\n\n每条曲线显示该引擎已使用的 KV Cache 容量占比，1 对应 100%。保留 job、后端、角色、instance 和 engine，在同一窗口与面板 59 对照。若某一副本水位接近上限且持续排队，同角色的平均水位仍可能较低。副本的绝对 KV 容量可以不同，百分比不能直接换算为相同字节数。缺少 engine 标签时只能读取暴露的实例粒度。\n\n### 指标与 Prometheus 序列\n\n| 图例或计算项 | 原始序列 |\n| --- | --- |\n| 单副本 KV 水位 | `vllm:kv_cache_usage_perc` |\n"
+          },
+          "links": [
+            {
+              "title": "查看原图 · KV cache usage per P/D replica",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=60&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "id": 161,
+          "title": "指标说明 · Proxy 请求阶段与 D ITL 的 P95 有效样本数",
+          "gridPos": {
+            "x": 0,
+            "y": 256,
+            "w": 12,
+            "h": 9
+          },
+          "options": {
+            "mode": "markdown",
+            "content": "**原面板**　P95 sample counts · Proxy stages & Decode ITL\n\n**采集端**　Proxy、D 端 vLLM API　`/metrics`\n\n### 统计口径\n\n用 $__rate_interval 窗口内各直方图 _count 的增量估算样本数，再按后端求和。左轴对应面板 14 的 TTFT、49 的 P HTTP、16 的 P 回包到发出 D、17 的 D 发出到首 token，沿用各 P95 的 outcome 范围。前后两个首 token 指标要求流式有效输出，P HTTP 也可有非流式样本。右轴对应面板 48/53 的 D ITL，统计首 token 后相邻生成输出的间隔数，一条请求可贡献多个。Prometheus 对窗口边缘作外推，增量可能含小数；已有序列在窗内没有观测时为 0，缺少序列或抓取点不足时留空。\n\n### 指标与 Prometheus 序列\n\n| 图例或计算项 | 原始序列 |\n| --- | --- |\n| TTFT 请求 | `pd_proxy_ttft_seconds_count` |\n| P HTTP 请求 | `pd_proxy_prefill_http_seconds_count` |\n| D→首 token 请求 | `pd_proxy_d_send_to_first_token_seconds_count` |\n| D 生成间隔 | `vllm:inter_token_latency_seconds_count` |\n| P→D 转发请求 | `pd_proxy_p_response_to_d_send_seconds_count` |\n"
+          },
+          "links": [
+            {
+              "title": "查看原图 · P95 sample counts · Proxy stages & Decode ITL",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=61&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "id": 162,
+          "title": "指标说明 · UCM 交接、加载、多卡就绪差与保存等待的 P95 有效样本数",
+          "gridPos": {
+            "x": 12,
+            "y": 256,
+            "w": 12,
+            "h": 9
+          },
+          "options": {
+            "mode": "markdown",
+            "content": "**原面板**　P95 sample counts · UCM handoff, load, rank spread & save wait\n\n**采集端**　P、D 端 vLLM API　`/metrics`\n\n### 统计口径\n\n每条曲线为对应 P95 直方图 _count 在 $__rate_interval 窗口中的估算增量。交接对齐面板 3，需要有效的 P 时间戳；D 本机加载对齐面板 38/50，只要外部加载成功即可计时。多卡就绪差对齐面板 50，要求有效交接且至少两个 rank 实际加载。P 保存等待对齐面板 39/49，包含实际等待为零的样本。四条曲线的入样条件不同，不能相加。样本稀少时，桶内插值的 P95 可能由很少的请求决定。增量可能因外推含小数，缺少抓取数据时留空。\n\n### 指标与 Prometheus 序列\n\n| 图例或计算项 | 原始序列 |\n| --- | --- |\n| P→D 有效交接 | `ucm:pd_kv_handoff_seconds_count` |\n| D 本机加载 | `ucm:pd_kv_load_seconds_count` |\n| D 多卡就绪差 | `ucm:pd_worker_ready_spread_seconds_count` |\n| P 保存等待 | `ucm:pd_prefill_save_wait_seconds_count` |\n"
+          },
+          "links": [
+            {
+              "title": "查看原图 · P95 sample counts · UCM handoff, load, rank spread & save wait",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=62&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "id": 163,
+          "title": "指标说明 · 所选时段内 P 输入与 D 实际输出长度的累计分布",
+          "gridPos": {
+            "x": 0,
+            "y": 265,
+            "w": 12,
+            "h": 9
+          },
+          "options": {
+            "mode": "markdown",
+            "content": "**原面板**　P input & D output length distribution (Selected range)\n\n**采集端**　P、D 端各 vLLM API　`/metrics`\n\n### 统计口径\n\n按所选时段汇总每个后端、每个角色的请求长度直方图。P 取 prompt token，D 取实际生成 token；每行用不超过该长度上限的请求数增量，除以同后端、同角色的全部请求样本数增量。例如 P 的 2048 行为 80%，表示约八成 P 样本输入长度不超过 2048 token。桶是累计值，相邻桶的占比之差才是该长度区间的占比。表格按数值上限升序排列，只显示有限上限；超过最大有限桶的请求仍计入分母。窗口内没有样本时对应角色留空。\n\n### 指标与 Prometheus 序列\n\n| 角色 | 原始序列 |\n| --- | --- |\n| P 输入长度 | `vllm:request_prompt_tokens_bucket`、`vllm:request_prompt_tokens_count` |\n| D 实际输出长度 | `vllm:request_generation_tokens_bucket`、`vllm:request_generation_tokens_count` |\n"
+          },
+          "links": [
+            {
+              "title": "查看原图 · P input & D output length distribution (Selected range)",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=63&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}",
               "targetBlank": false
             }
           ]

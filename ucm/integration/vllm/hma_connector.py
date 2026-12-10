@@ -1002,6 +1002,13 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
     def get_block_size(self) -> int:
         return self.hash_block_size
 
+    def max_reusable_prefix_tokens(self, total_tokens: int) -> int:
+        reusable = max(0, total_tokens - 1)
+        if self.is_v41_layout:
+            # V4.1 cannot resume from within a transient compressor block.
+            return reusable // self.hash_block_size * self.hash_block_size
+        return reusable
+
     def _get_mla_dump_slice(self, dump_block_start: int = 0) -> slice:
         """Select this worker's MLA records across the TP*PCP replica domain.
 

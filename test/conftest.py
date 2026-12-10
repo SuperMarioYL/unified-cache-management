@@ -40,8 +40,8 @@ def pytest_addoption(parser):
 def pytest_collection_modifyitems(config, items):
     kept = items[:]
 
-    markers = [m.split(":", 1)[0].strip() for m in config.getini("markers")]
-    for name in markers:
+    # Third-party plugins can register unrelated markers and boolean options.
+    for name in ("stage", "feature", "platform"):
         opt = config.getoption(f"--{name}", "").strip()
         if not opt:
             continue
@@ -105,8 +105,7 @@ def _setup_html_report(config: pytest.Config, report_dir: Path) -> None:
 def _generate_build_info(config: pytest.Config) -> str:
     ts = dt.datetime.now().strftime("%Y-%m-%d_%H:%M:%S")
     cli_parts = []
-    markers = [m.split(":", 1)[0].strip() for m in config.getini("markers")]
-    for opt in markers:
+    for opt in ("stage", "feature", "platform"):
         val = config.getoption(opt, "")
         if val:
             cli_parts.append(f"{opt}={val}")

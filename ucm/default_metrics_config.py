@@ -15,6 +15,13 @@ from typing import Any
 
 # fmt: off
 _COUNTER_METRICS = [
+    ("scheduler_load_bytes_total", "Logical KV bytes scheduled for loading, counting each distinct KV shard once"),
+    ("scheduler_save_bytes_total", "Logical KV bytes scheduled for saving, counting each distinct KV shard once"),
+    ("prefix_query_full_hit_requests_total", "Prefix queries with external hits covering all reusable full blocks together with local hits"),
+    ("prefix_query_partial_hit_requests_total", "Prefix queries with external hits covering only part of the reusable full blocks together with local hits"),
+    ("prefix_query_miss_requests_total", "Prefix queries with no external KV hit"),
+    ("load_requests_num", "Requests successfully loaded by this worker"),
+    ("load_blocks_num", "KV blocks successfully loaded by this worker"),
     ("pd_handoff_observed_total", "D receive attempts with a valid P-to-last-worker handoff observation"),
     ("pd_handoff_no_external_load_total", "D receive attempts completed without an external KV load"),
     ("pd_handoff_failed_total", "D receive attempts with a failed KV load"),
@@ -603,6 +610,9 @@ _COUNTER_METRICS = [
     ),
 ]
 _GAUGE_METRICS = [
+    ("pd_loading_requests", "Current D requests dispatched for KV loading and awaiting worker reports", {"multiprocess_mode": "livemostrecent"}),
+    ("pending_load_tasks", "Asynchronous KV load tasks pending completion on this worker", {"multiprocess_mode": "livemostrecent"}),
+    ("pending_dump_tasks", "Asynchronous KV dump tasks pending completion on this worker", {"multiprocess_mode": "livemostrecent"}),
     ("pd_visibility_waiting_requests", "Current D requests deferred because shared KV is not yet visible, counted once per request", {"multiprocess_mode": "livemostrecent"}),
     (
         "yuanrong_dram_used_bytes",
@@ -824,7 +834,11 @@ _CONNECTOR_INTERFACE_DURATION_BUCKETS = [
 ]
 _PD_REQUEST_BUCKETS = [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 480, 600]
 _WORKER_DURATION_BUCKETS = [0.000001, 0.000005, 0.00001, 0.00005, 0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 10, 30, 120, 480, 600]
+_LOAD_SAVE_DURATION_BUCKETS_MS = [0.1, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000]
 _HISTOGRAM_METRICS = [
+    ("pd_kv_load_seconds", "D scheduler dispatch to receipt of the last participating worker report for a successful external KV load (seconds)", _PD_REQUEST_BUCKETS),
+    ("pd_prefill_save_wait_seconds", "Time a P request spent blocked waiting for its KV save to complete (seconds)", _PD_REQUEST_BUCKETS),
+    ("load_duration", "Worker wall time from starting a KV load to successful completion (ms)", _LOAD_SAVE_DURATION_BUCKETS_MS),
     ("pd_kv_handoff_seconds", "Successful P prefill completion to the last participating D worker declaring KV ready (seconds)", _PD_REQUEST_BUCKETS),
     ("pd_visibility_wait_seconds", "D first lookup to a schedulable external KV hit, including deferred lookups (seconds)", _PD_REQUEST_BUCKETS),
     ("pd_visibility_deferred_external_hit_seconds", "Time from the first scheduling deferral until D can proceed with an external KV hit (seconds)", _PD_REQUEST_BUCKETS),

@@ -390,9 +390,16 @@ def test_handshake_creates_one_store_per_stage():
     conn = _make_connector(cls, pp_size=2)
     conn._is_pp = True
 
-    conn.set_xfer_handshake_metadata_pp_aware(_metadata([(0, 4), (4, 4)]))
+    metadata = _metadata([(0, 4), (4, 4)])
+    metadata[(0, 0)]["logical_block_size"] = 768
+    metadata[(1, 0)]["logical_block_size"] = 640
+    conn.set_xfer_handshake_metadata_pp_aware(metadata)
 
     assert factory.call_count == 2
+    assert conn._scheduler_block_bytes == 1408
+    assert all(
+        "logical_block_size" not in call.args[1] for call in factory.call_args_list
+    )
     assert len(conn._pp_stores) == 2
     assert conn.store is conn._pp_stores[0]
 

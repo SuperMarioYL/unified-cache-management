@@ -303,34 +303,11 @@ CONNECTOR_INTERFACE_METHODS = {
 
 
 def _install_stubs():
-    _install_module(
-        "numpy",
-        ndarray=object,
-        bool_=bool,
-        uint64="uint64",
-        int64="int64",
-        zeros=lambda shape, *args, **kwargs: [
-            [0 for _ in range(shape[1])] for _ in range(shape[0])
-        ],
-        vstack=lambda rows: list(rows),
-        concatenate=lambda arrays, axis=0: [
-            item for array in arrays for item in list(array)
-        ],
-        asarray=lambda values, dtype=None: values,
-        arange=lambda *args, **kwargs: list(range(*args)),
-        isscalar=lambda value: isinstance(value, (int, float, bool, str, bytes)),
-    )
     _install_package("ucm", REPO_ROOT / "ucm")
     _install_package("ucm.integration", REPO_ROOT / "ucm" / "integration")
     _install_package("ucm.integration.vllm", REPO_ROOT / "ucm" / "integration" / "vllm")
     # Python 3.12 evaluates torch.dtype annotations while importing HMA/HLA.
     _install_module("torch", Tensor=type("Tensor", (), {}), dtype=type("dtype", (), {}))
-    _install_module(
-        "prometheus_client",
-        Counter=FakeCounter,
-        Gauge=FakeGauge,
-        Histogram=FakeHistogram,
-    )
     _install_module("wrapt", ObjectProxy=object)
     # Keep CPU protocol tests isolated even when a real vLLM is installed.
     _install_module("vllm", __path__=[])
@@ -1151,16 +1128,23 @@ def test_explicit_metric_namespace_is_preserved(name, field):
 
 def test_default_kv_export_names_keep_internal_snapshot_keys():
     _reset_fakes()
+    import yaml
+
     from ucm.default_metrics_config import get_default_metrics_config
 
     config = get_default_metrics_config()
     definitions = setup_ucm_metrics(config)
-    kv_definitions = [
-        d for d in definitions if d.name.startswith(("kv_client_", "kv_transport_"))
-    ]
-    assert len(kv_definitions) == 37
+    catalog = yaml.safe_load(
+        (REPO_ROOT / "kv_semantics/metrics/config/kv_metrics.yaml").read_text()
+    )
+    kv_names = {
+        item["name"]
+        for kind in ("counter", "gauge", "histogram")
+        for item in catalog.get(kind, [])
+    }
+    assert kv_names <= {definition.name for definition in definitions}
     for definition in definitions:
-        prefix = "kv:" if definition in kv_definitions else "ucm:"
+        prefix = "kv:" if definition.name in kv_names else "ucm:"
         assert definition.vllm_connector_name == prefix + definition.name
         assert (
             multiproc_metric_name(config, definition.vllm_connector_name)
@@ -1422,6 +1406,47 @@ def test_ucm_connector_drains_scheduler_vllm_connector_snapshot():
     }
 
 
+def test_uniproc_worker_metrics_keep_their_rank_when_scheduler_drains():
+    _reset_fakes()
+    worker = object.__new__(UCMConnector)
+    scheduler = object.__new__(UCMConnector)
+    for connector, role, rank in (
+        (worker, KVConnectorRole.WORKER, 7),
+        (scheduler, KVConnectorRole.SCHEDULER, "scheduler"),
+    ):
+        connector._worker_rank = rank
+        connector.launch_config = {}
+        connector._setup_ucm_metrics(_vllm_config(), role)
+    prom = UCMPromMetrics(_vllm_config(), _metric_types(), [], {0: []})
+    definitions = get_vllm_connector_metric_definitions(DEFAULT_METRICS_CONFIG)
+    buckets = next(d.buckets for d in definitions if d.name == "load_duration")
+    for drainer, pending in ((scheduler, 1), (worker, 0)):
+        fake_ucmmetrics.snapshot = (
+            {
+                "load_requests_num": 1,
+                "load_blocks_num": 3,
+                "scheduler_load_bytes_total": 6,
+            },
+            {"pending_load_tasks": pending, "pending_dump_tasks": pending},
+            {"load_duration": ([1] + [0] * len(buckets), 0.1)},
+        )
+        prom.observe(drainer.get_kv_connector_stats().data)
+    for name in ("pending_load_tasks", "pending_dump_tasks"):
+        children = FakeGauge.created["ucm:" + name].children
+        assert set(children) == {("7",)}
+        assert children[("7",)].set_values == [1, 0]
+    for name, delta in (("load_requests_num", 1), ("load_blocks_num", 3)):
+        children = FakeCounter.created["ucm:" + name].children
+        assert set(children) == {("7",)}
+        assert children[("7",)].increments == [delta, delta]
+    children = FakeHistogram.created["ucm:load_duration"].children
+    assert set(children) == {("7",)}
+    assert children[("7",)]._buckets[0].value == 2
+    children = FakeCounter.created["ucm:scheduler_load_bytes_total"].children
+    assert set(children) == {("scheduler",)}
+    assert children[("scheduler",)].increments == [6, 6]
+
+
 def test_ucm_connector_records_prefix_cache_token_counters():
     _reset_fakes()
     connector = object.__new__(UCMConnector)
@@ -1446,6 +1471,138 @@ def test_ucm_connector_records_prefix_cache_token_counters():
         "connector_get_block_size_duration_ms",
         "connector_get_num_new_matched_tokens_duration_ms",
     }
+
+
+@pytest.mark.parametrize("tp,kv_heads,dp", [(4, 8, 0), (8, 8, 0), (8, 2, 1)])
+@pytest.mark.parametrize("mla", [True, False])
+def test_scheduler_counts_logical_dispatch_bytes_before_tp_fanout(
+    monkeypatch, tmp_path, tp, kv_heads, dp, mla
+):
+    import numpy as np
+
+    _reset_fakes()
+    ucm = ucm_connector_module
+    monkeypatch.setattr(ucm, "_SHM_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        ucm, "get_world_group", lambda: SimpleNamespace(rank_in_group=dp * tp)
+    )
+    monkeypatch.setattr(
+        ucm.UcmConnectorFactoryV1, "create_connector", lambda *args: None, raising=False
+    )
+    direct = object.__new__(UCMDirectConnector)
+    direct.connector_configs = [
+        {"ucm_connector_name": "test", "ucm_connector_config": {}}
+    ]
+    direct.unique_id = "bytes-test"
+    direct.launch_config = {}
+    direct.is_mla = mla
+    direct.tp_size = tp
+    direct.blocks_per_chunk = 1
+    direct.device_id = direct.local_rank = 0
+    direct.device = Mock()
+    direct._vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            data_parallel_rank=dp, tensor_parallel_size=tp, world_size=tp
+        ),
+        model_config=SimpleNamespace(get_total_num_kv_heads=lambda: kv_heads),
+    )
+
+    # Both a null slot and I/O alignment consume Store space but no KV bytes.
+    layout = object.__new__(ucm.KVCacheLayout)
+    layout.use_layerwise = True
+    layout.tensor_size_lists = np.array([[768, 256]])
+    layout.base_ptrs = np.array([[1024, 0]])
+    layout.buffer_sizes = np.array([[7680, 0]])
+    direct._role = KVConnectorRole.WORKER
+    direct._create_store(layout)
+    direct._role = KVConnectorRole.SCHEDULER
+    direct._create_store(None)
+    if dp == 0:
+        assert ucm._scheduler_read_block_size() == 4096
+
+    scheduler = object.__new__(UCMConnector)
+    scheduler._metrics_dispatcher = Mock()
+    scheduler.connector = direct
+    step = SimpleNamespace(finished_req_ids=set(), preempted_req_ids=set())
+    direct.build_connector_meta = Mock(
+        return_value=ucm.UCMConnectorMetadata(
+            {
+                "r1": RequestDispatchMeta(
+                    ([b"a"], [1]), ([b"b", b"tail"], [2, 3]), dump_tail_tokens=3
+                ),
+                "r2": RequestDispatchMeta(([b"c", b"d"], [4, 5]), ([], [])),
+            }
+        )
+    )
+    scheduler.build_connector_meta(step)
+    logical_bytes = 768 if mla else 768 * min(tp, kv_heads)
+    assert {"scheduler_load_bytes_total": 3 * logical_bytes} in fake_ucmmetrics.updated
+    assert {"scheduler_save_bytes_total": 2 * logical_bytes} in fake_ucmmetrics.updated
+
+    fake_ucmmetrics.updated.clear()
+    direct._scheduler_block_bytes = None
+    scheduler.build_connector_meta(step)
+    assert all(
+        not any(name.startswith("scheduler_") for name in sample)
+        for sample in fake_ucmmetrics.updated
+    )
+
+
+@pytest.mark.parametrize(
+    "total,hbm,external,expected",
+    [
+        (33, 16, 16, "full_hit"),
+        (32, 0, 31, "full_hit"),
+        (32, 0, 16, "partial_hit"),
+        (48, 16, 0, "miss"),
+        (48, 48, 0, "miss"),
+    ],
+)
+def test_scheduler_classifies_prefix_against_reusable_tokens(
+    total, hbm, external, expected
+):
+    _reset_fakes()
+    scheduler = object.__new__(UCMConnector)
+    scheduler._classified_prefix_requests = set()
+    direct = scheduler.connector = object.__new__(UCMDirectConnector)
+    direct.block_size = 16
+    direct.use_layerwise = False
+    direct.get_num_new_matched_tokens = lambda *_: (external, False)
+    direct.build_connector_meta = lambda _: ucm_connector_module.UCMConnectorMetadata()
+    req = SimpleNamespace(request_id="r", num_tokens=total)
+
+    # Repeated scheduler lookups still update token-level metrics each time.
+    for _ in range(2):
+        scheduler.get_num_new_matched_tokens(req, hbm)
+    classes = [
+        s
+        for s in fake_ucmmetrics.updated
+        if any(n.startswith("prefix_query_") for n in s)
+    ]
+    assert classes == [{f"prefix_query_{expected}_requests_total": 1}]
+    assert (
+        sum("total_prefix_query_tokens_total" in s for s in fake_ucmmetrics.updated)
+        == 2
+    )
+    scheduler.build_connector_meta(SimpleNamespace(finished_req_ids={"r"}))
+    assert not scheduler._classified_prefix_requests
+
+
+def test_deferred_prefix_retries_only_count_final_lookup(decode_visibility):
+    scheduler, request, _, _ = decode_visibility
+    scheduler._classified_prefix_requests = set()
+    _reset_fakes()
+    for _ in range(2):
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
+    scheduler.connector.get_num_new_matched_tokens.return_value = (32, False)
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (32, False)
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (32, False)
+    classes = [
+        s
+        for s in fake_ucmmetrics.updated
+        if any(n.startswith("prefix_query_") for n in s)
+    ]
+    assert classes == [{"prefix_query_full_hit_requests_total": 1}]
 
 
 def test_ucm_connector_public_interfaces_record_durations_on_failure():
@@ -1619,7 +1776,8 @@ def test_direct_connector_get_finished_records_async_durations():
         {
             "save_duration": 125.0,
             "save_completion_wait_duration": 25.0,
-        }
+        },
+        {"pending_dump_tasks": 0},
     ]
 
 
@@ -1645,6 +1803,8 @@ def test_direct_connector_poll_records_zero_completion_wait_duration():
     connector = object.__new__(UCMDirectConnector)
     connector.store = Store()
     connector._rank_consistency = RankConsistency()
+    connector._pd_prefill_requests = {"req-1"}
+    connector._connector_worker_meta = ucm_connector_module.UCMWorkerMetadata()
     connector.enable_event_sync = False
     connector.device = None
     task = object()
@@ -1667,11 +1827,13 @@ def test_direct_connector_poll_records_zero_completion_wait_duration():
     assert connector._pending_dump_tasks == []
     assert connector.store.checked == [task]
     assert connector._rank_consistency.waited == [task]
+    assert connector._connector_worker_meta.pd_prefill_save_wait_seconds == {}
     assert fake_ucmmetrics.updated == [
         {
             "save_duration": 100.0,
             "save_completion_wait_duration": 0.0,
-        }
+        },
+        {"pending_dump_tasks": 0},
     ]
 
 
@@ -1697,6 +1859,7 @@ def test_partial_tail_lookup_dispatches_only_reusable_slots(num_tokens, slots, m
     request = SimpleNamespace(
         request_id="req",
         status="waiting",
+        kv_transfer_params={"do_remote_decode": True},
         num_tokens=num_tokens,
         all_token_ids=list(range(num_tokens)),
     )
@@ -1706,6 +1869,7 @@ def test_partial_tail_lookup_dispatches_only_reusable_slots(num_tokens, slots, m
         connector.requests_meta["req"], 1, slots, True
     )
     assert plan.load_block_ids == (keys[: len(slots)], slots)
+    assert plan.is_pd_prefill
     # The final scheduled token makes the short tail eligible for dump.
     extra_slots = [9] if num_tokens == 129 else []
     final = connector._generate_dispatch_meta(
@@ -1732,7 +1896,7 @@ def test_pending_tail_is_consumed_before_registered_page_is_reused():
 
     connector._tail_buffer = SimpleNamespace(stage=stage)
 
-    def wait(pending):
+    def wait(pending, **kwargs):
         writes.append(tuple(pending.task))
 
     connector._wait_pending_dump_task = wait
@@ -1844,6 +2008,140 @@ def test_request_async_reschedule_does_not_dispatch_duplicate_load():
     assert dispatch.load_async is False
 
 
+def _direct_metrics_worker():
+    worker = object.__new__(UCMDirectConnector)
+    worker._skip_null_vllm_blocks = True
+    worker.tp_rank = 0
+    worker.is_mla = False
+    worker.block_data_size = 64
+    worker.store = Mock()
+    worker.kv_cache_layout = Mock()
+    worker.kv_cache_layout.extract_block_addrs.return_value.shape = (2, 1)
+    worker._rank_consistency = Mock(enabled=False)
+    worker._rank_consistency.submit_load.side_effect = (
+        lambda store, by_req, *args, **kwargs: next(iter(by_req))
+    )
+    worker._connector_worker_meta = ucm_connector_module.UCMWorkerMetadata()
+    worker._pending_dump_tasks = []
+    worker._pending_load_tasks = {}
+    worker._async_dump_req_ids = set()
+    worker._invalid_block_ids = set()
+    worker._pd_prefill_requests = set()
+    worker.enable_event_sync = False
+    worker._get_event_handle = lambda: 0
+    return worker
+
+
+@pytest.mark.parametrize("load_async", [False, True])
+def test_direct_load_metrics_count_only_successful_blocks(monkeypatch, load_async):
+    _reset_fakes()
+    worker = _direct_metrics_worker()
+    clock = [1.0]
+    monkeypatch.setattr(ucm_connector_module.time, "perf_counter", lambda: clock[0])
+
+    def wait_load(request_id):
+        if not load_async:
+            clock[0] = 1.125
+        if request_id == "bad":
+            raise RuntimeError("load failed")
+
+    worker._rank_consistency.wait_load.side_effect = wait_load
+    worker.bind_connector_metadata(
+        ucm_connector_module.UCMConnectorMetadata(
+            {
+                "ok": RequestDispatchMeta(
+                    ([b"x", b"null", b"y"], [1, 0, 2]), ([], []), load_async=load_async
+                ),
+                "bad": RequestDispatchMeta(
+                    ([b"z"], [3]), ([], []), load_async=load_async
+                ),
+            }
+        )
+    )
+    # A single sync sample spans the entire batch; async sampling ends on
+    # the completion poll, even after the step's metadata was discarded.
+    worker.start_load_kv(None)
+    worker.clear_connector_metadata()
+    if load_async:
+        assert not any("load_duration" in item for item in fake_ucmmetrics.updated)
+        worker._rank_consistency.check_load.return_value = False
+        assert worker.get_finished(set()) == (None, None)
+        clock[0] = 1.125
+        worker._rank_consistency.check_load.return_value = True
+        assert worker.get_finished(set()) == (None, {"ok", "bad"})
+        assert [
+            item["pending_load_tasks"]
+            for item in fake_ucmmetrics.updated
+            if "pending_load_tasks" in item
+        ] == [1, 2, 1, 0]
+    assert [item for item in fake_ucmmetrics.updated if "load_duration" in item] == [
+        {
+            "load_duration": 125.0,
+            "load_requests_num": 1,
+            "load_blocks_num": 2,
+            "load_bytes_total": 128,
+        }
+    ]
+    assert worker._connector_worker_meta.load_failed_reqs == {"bad"}
+
+
+def test_direct_prefill_save_wait_reduces_ranks_before_adding_chunks(monkeypatch):
+    _reset_fakes()
+    clock = [1.0]
+    monkeypatch.setattr(ucm_connector_module.time, "perf_counter", lambda: clock[0])
+    scheduler = object.__new__(UCMDirectConnector)
+    scheduler._rank_consistency = Mock()
+    scheduler._pd_save_wait_totals = {}
+    workers = [_direct_metrics_worker(), _direct_metrics_worker()]
+    # Both chunks save in the same batch as a shorter local request. Its
+    # release blocks on the shared task, including the producer's bytes.
+    for chunk, waits in enumerate(((0.25, 0.125), (0.0625, 0.375))):
+        local_id = f"local-{chunk}"
+        metadata = ucm_connector_module.UCMConnectorMetadata(
+            {
+                "prefill": RequestDispatchMeta(
+                    ([], []), ([b"x"], [1]), is_pd_prefill=True
+                ),
+                "no_dump": RequestDispatchMeta(([], []), ([], []), is_pd_prefill=True),
+                local_id: RequestDispatchMeta(([], []), ([b"y"], [2])),
+            }
+        )
+        finished = {local_id} if chunk == 0 else {local_id, "prefill", "no_dump"}
+        reports = []
+        for worker, seconds in zip(workers, waits):
+
+            def wait_dump(task, duration=seconds):
+                clock[0] += duration
+
+            worker._rank_consistency.wait_dump.side_effect = wait_dump
+            worker.bind_connector_metadata(metadata)
+            worker.wait_for_save()
+            worker.clear_connector_metadata()
+            worker.get_finished(finished)
+            reports.append(worker.build_connector_worker_meta())
+            assert worker.build_connector_worker_meta() is None
+        scheduler.update_connector_output(
+            SimpleNamespace(kv_connector_worker_meta=reports[0].aggregate(reports[1]))
+        )
+        if chunk == 0:
+            assert scheduler._pd_save_wait_totals == {"prefill": 0.25}
+            assert not any(
+                "pd_prefill_save_wait_seconds" in s for s in fake_ucmmetrics.updated
+            )
+    assert scheduler._pd_save_wait_totals == {}
+    assert all(not worker._pd_prefill_requests for worker in workers)
+    assert [
+        item["pending_dump_tasks"]
+        for item in fake_ucmmetrics.updated
+        if "pending_dump_tasks" in item
+    ] == [1, 0] * 4
+    assert sorted(
+        item["pd_prefill_save_wait_seconds"]
+        for item in fake_ucmmetrics.updated
+        if "pd_prefill_save_wait_seconds" in item
+    ) == [0.0, 0.625]
+
+
 def test_request_async_poll_reports_only_completed_loads():
     class RankConsistency:
         def __init__(self):
@@ -1857,6 +2155,7 @@ def test_request_async_poll_reports_only_completed_loads():
             self.waited.append(task)
 
     connector = object.__new__(UCMDirectConnector)
+    connector.block_data_size = 64
     connector._rank_consistency = RankConsistency()
     connector._pending_load_tasks = {
         "req-async": PendingLoadTask(object(), "req-async", [40, 41])
@@ -1906,6 +2205,9 @@ def test_multiproc_logger_uses_prefix_and_dispatcher_snapshot(
     _reset_fakes()
     import ucm.observability as observability
 
+    monkeypatch.setattr(observability, "Counter", FakeCounter)
+    monkeypatch.setattr(observability, "Gauge", FakeGauge)
+    monkeypatch.setattr(observability, "Histogram", FakeHistogram)
     config = _metrics_config()
     if public_names:
         for kind in ("counter", "gauge", "histogram"):
@@ -2807,23 +3109,43 @@ def test_layerwise_records_save_bytes_once():
     assert connector.dump_total_ptrs is None
 
 
-def test_hybrid_layerwise_records_load_bytes_once():
+@pytest.mark.parametrize(
+    "failed_requests, completion_metrics",
+    [
+        (set(), {"load_duration": 250.0, "load_requests_num": 2, "load_blocks_num": 3}),
+        ({"a"}, {"load_duration": 250.0, "load_requests_num": 1, "load_blocks_num": 2}),
+        ({"a", "b"}, {}),
+    ],
+    ids=["all-completed", "partially-completed", "all-failed-on-last-layer"],
+)
+def test_hybrid_layerwise_records_load_bytes_once(failed_requests, completion_metrics):
     _reset_fakes()
     from ucm.integration.vllm.hla_connector import (
         UCMHybridLinearAttentionLayerWiseConnector,
     )
 
     connector = object.__new__(UCMHybridLinearAttentionLayerWiseConnector)
-    connector._layerwise_load_bytes = 768
-    connector._layerwise_load_bytes_recorded = False
+    connector._load_bytes_total = 768
+    connector._load_bytes_recorded = False
+    connector._load_started_at = 2.0
+    connector._load_finished_at = 2.25
+    connector.request_data = [
+        ("a", [], [b"x"], [], []),
+        ("b", [], [b"y", b"z"], [], []),
+    ]
+    # A failed final wait leaves its pair pending after earlier layers loaded.
+    connector._pending_load_pairs = {
+        req: {(0, 1)} if req in failed_requests else set() for req in ("a", "b")
+    }
+    connector._failure_req_ids = failed_requests
 
-    connector._record_layerwise_load_bytes()
-    connector._record_layerwise_load_bytes()
+    connector._record_load_bytes()
+    connector._record_load_bytes()
 
-    assert fake_ucmmetrics.updated == [{"load_bytes_total": 768}]
+    assert fake_ucmmetrics.updated == [{"load_bytes_total": 768, **completion_metrics}]
 
 
-def test_hybrid_layerwise_records_save_bytes_once():
+def test_hybrid_layerwise_records_save_bytes_once(monkeypatch):
     _reset_fakes()
     from ucm.integration.vllm.hla_connector import (
         UCMHybridLinearAttentionLayerWiseConnector,
@@ -2831,20 +3153,97 @@ def test_hybrid_layerwise_records_save_bytes_once():
 
     connector = object.__new__(UCMHybridLinearAttentionLayerWiseConnector)
     connector.is_save = True
-    connector._dump_transfer_data = ([], [], {}, {"req-1"})
-    connector._connector_metadata = None
-    connector.commit_row_id = 0
-    connector.row_ids = []
-    connector.dump_tasks = {}
-    connector._layerwise_save_bytes = 896
+    connector.need_load = False
+    connector._connector_metadata = connector._dump_plan = None
+    connector._dump_tasks = []
+    connector._dumped_layers = set()
+    connector._dumped_group_slots = set()
+    connector._submitted_group_slots = set()
+    connector._waited_group_slots = set()
+    connector._load_bytes_recorded = True
+    connector._save_bytes_total = 896
+    connector._save_started_at = 10.0
     connector._rank_consistency = SimpleNamespace(finish_dump=lambda request_ids: None)
     connector.enable_event_sync = False
+    monkeypatch.setattr(ucm_connector_module.time, "perf_counter", lambda: 10.125)
 
     connector.wait_for_save()
+    connector.wait_for_save()
 
-    assert fake_ucmmetrics.updated == [{"save_bytes_total": 896}]
-    assert connector._layerwise_save_bytes == 0
+    assert fake_ucmmetrics.updated == [
+        {"save_bytes_total": 896, "save_duration": 125.0}
+    ]
+    assert connector._save_bytes_total == 0
     assert connector.is_save is False
+
+
+@pytest.mark.parametrize("is_mla,attention_shards", [(True, 1), (False, 2)])
+def test_hla_scheduler_reads_worker_group_geometry(
+    tmp_path, monkeypatch, is_mla, attention_shards
+):
+    import numpy as np
+    from ucm.integration.vllm.hla_connector import (
+        HLARequestDispatchMeta,
+        UCMHybridLinearAttentionConnector,
+    )
+
+    monkeypatch.setattr(ucm_connector_module, "_SHM_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        ucm_connector_module,
+        "get_world_group",
+        lambda: SimpleNamespace(rank_in_group=0),
+    )
+    monkeypatch.setattr(
+        ucm_connector_module.UcmConnectorFactoryV1,
+        "create_connector",
+        Mock(),
+        raising=False,
+    )
+    parallel = SimpleNamespace(
+        pipeline_parallel_size=1, tensor_parallel_size=8, data_parallel_rank=1
+    )
+    worker = object.__new__(UCMHybridLinearAttentionConnector)
+    worker._role = KVConnectorRole.WORKER
+    worker._vllm_config = SimpleNamespace(
+        parallel_config=parallel,
+        model_config=SimpleNamespace(get_total_num_kv_heads=lambda: 2),
+    )
+    worker.launch_config = {"enable_metrics": True}
+    worker.is_mla, worker.device_id, worker.blocks_per_chunk = is_mla, 0, 1
+    worker.unique_id = "hla-metrics"
+    worker.connector_configs = [
+        {"ucm_connector_name": "test", "ucm_connector_config": {}}
+    ]
+    worker._configure_numa_placement = Mock()
+    worker._set_default_shm_buffer_capacity = Mock()
+    layout = SimpleNamespace(
+        block_size=96,
+        shard_size=96,
+        tensor_size_list=[64, 32],
+        direct_group_bytes={0: 96, 1: 32},
+        base_ptrs=np.array([1024]),
+        buffer_sizes=np.array([8192]),
+    )
+    worker._create_store(layout)
+
+    scheduler = object.__new__(UCMHybridLinearAttentionConnector)
+    scheduler._vllm_config = worker._vllm_config
+    scheduler.tp_size, scheduler.is_mla, scheduler.pcp_world_size = 8, is_mla, 1
+    scheduler._state_group_ids, scheduler._logical_group_bytes = {1}, {}
+    metadata = ucm_connector_module.UCMConnectorMetadata(
+        {
+            "req": HLARequestDispatchMeta(
+                load_block_ids=([b"state"], [3]),
+                load_group_ids=[1],
+                dump_block_ids=([b"latent"], [4]),
+                dump_group_ids=[0],
+            )
+        }
+    )
+    assert scheduler.estimate_metadata_logical_bytes(metadata) == (
+        8 * 32,
+        attention_shards * 96,
+    )
 
 
 def _create_metrics_test_store(monkeypatch, kind, launch_config, store_config):
@@ -3617,6 +4016,8 @@ def test_fawa_records_submitted_save_bytes():
     connector.wa_store = object()
     connector.window_group_ids = [1]
     connector._poll_completed_dump_tasks = lambda: None
+    connector.dump_owner_size = 1
+    connector.dump_owner_rank = 0
     connector.tp_size = 1
     connector.tp_rank = 0
     connector.wa_dump_block_wise = False
@@ -3983,6 +4384,7 @@ def test_pd_handoff_from_lookup_to_last_worker(monkeypatch, load_async):
         task = worker._rank_consistency.submit_load(
             Mock(), {"req": [b"x"]}, [b"x"], [0], [[1]]
         )
+        worker.block_data_size = 64
         worker._pending_load_tasks = {
             "req": PendingLoadTask(task, "req", [1], pd_handoff=True)
         }
@@ -3993,16 +4395,18 @@ def test_pd_handoff_from_lookup_to_last_worker(monkeypatch, load_async):
     assert worker.build_connector_worker_meta() is None
     outer.update_connector_output(SimpleNamespace(kv_connector_worker_meta=first_meta))
     lookup_samples = [
-        {"pd_visibility_waiting_requests": 0},
+        {"pd_visibility_waiting_requests": 0, "pd_loading_requests": 0},
         {"pd_visibility_waiting_requests": 1},
         {
             "pd_visibility_waiting_requests": 0,
             "pd_visibility_deferred_external_hit_seconds": 0.25,
         },
         {"pd_visibility_wait_seconds": 0.25},
+        {"pd_loading_requests": 1},
     ]
     assert observations == lookup_samples
 
+    clock[0] += 0.5
     monkeypatch.setattr(
         ucm_connector_module, "get_world_group", lambda: SimpleNamespace(rank=1)
     )
@@ -4016,7 +4420,12 @@ def test_pd_handoff_from_lookup_to_last_worker(monkeypatch, load_async):
     step.finished_req_ids.add("req")
     outer.build_connector_meta(step)
     assert observations == lookup_samples + [
-        {"pd_kv_handoff_seconds": 0.005, "pd_handoff_observed_total": 1}
+        {
+            "pd_kv_handoff_seconds": 0.005,
+            "pd_handoff_observed_total": 1,
+            "pd_kv_load_seconds": 0.5,
+            "pd_loading_requests": 0,
+        }
     ]
 
 
@@ -4028,18 +4437,26 @@ def test_pd_handoff_from_lookup_to_last_worker(monkeypatch, load_async):
         ("100", {0: 109, 1: 112}, False, "missing_timestamp"),
         (110, {0: 109, 1: 112}, False, "clock_order"),
         (100, {0: 109}, False, "incomplete"),
+        (100, {0: 109, 1: 110, 2: 111}, False, "incomplete"),
         (100, {0: 109, 1: 112}, True, "failed"),
     ],
 )
-def test_pd_handoff_excludes_unsuccessful_samples(start, reports, failure, outcome):
+def test_pd_handoff_sample_clocks_and_terminal_outcomes(
+    monkeypatch, start, reports, failure, outcome
+):
     from ucm.integration.vllm.pd_handoff_metrics import PDHandoffMetrics
 
+    clock = [10.0]
+    monkeypatch.setattr(ucm_connector_module.time, "monotonic", lambda: clock[0])
     observations = []
     outer = object.__new__(UCMConnector)
     outer.connector = Mock()
     tracker = outer._pd_handoff = PDHandoffMetrics(observations.append)
     tracker.start_lookup("req", {"pd_prefill_done_unix_ns": start})
     tracker.expect_workers("req", 2)
+    clock[0] += 0.25
+    tracker.expect_workers("req", 2)
+    clock[0] += 0.5
     meta = ucm_connector_module.UCMWorkerMetadata(
         pd_ready_by_request={"req": reports},
         load_failed_reqs={"req"} if failure else set(),
@@ -4047,9 +4464,13 @@ def test_pd_handoff_excludes_unsuccessful_samples(start, reports, failure, outco
     outer.update_connector_output(SimpleNamespace(kv_connector_worker_meta=meta))
     tracker.retire("req")
     outer.update_connector_output(SimpleNamespace(kv_connector_worker_meta=meta))
+    terminal = {f"pd_handoff_{outcome}_total": 1, "pd_loading_requests": 0}
+    if outcome in ("missing_timestamp", "clock_order"):
+        terminal["pd_kv_load_seconds"] = 0.75
     assert observations == [
-        {"pd_visibility_waiting_requests": 0},
-        {f"pd_handoff_{outcome}_total": 1},
+        {"pd_visibility_waiting_requests": 0, "pd_loading_requests": 0},
+        {"pd_loading_requests": 1},
+        terminal,
     ]
 
 
@@ -4112,30 +4533,37 @@ def test_pd_handoff_terminal_before_any_worker_dispatch(monkeypatch, outcome):
     outer._pd_handoff.retire(request.request_id)
     assert not outer._pd_wait_since
     assert observations == [
-        {"pd_visibility_waiting_requests": 0},
+        {"pd_visibility_waiting_requests": 0, "pd_loading_requests": 0},
         {f"pd_handoff_{outcome}_total": 1},
     ]
 
 
-def test_pd_handoff_last_ready_rank_and_preempted_attempt():
+def test_pd_handoff_last_ready_rank_and_preempted_attempt(monkeypatch):
     from ucm.integration.vllm.pd_handoff_metrics import PDHandoffMetrics
 
     observations = []
+    clock = [0.0]
+    monkeypatch.setattr(ucm_connector_module.time, "monotonic", lambda: clock[0])
     tracker = PDHandoffMetrics(observations.append)
     for req_id in ["normal", "preempted"]:
         tracker.start_lookup(req_id, {"pd_prefill_done_unix_ns": 100_000_000})
         tracker.expect_workers(req_id, 2)
         tracker.worker_report(req_id, {1: 180_000_000})
     tracker.preempt("preempted")
+    clock[0] += 0.5
     tracker.worker_report("preempted", {0: 200_000_000})
     tracker.worker_report("normal", {0: 150_000_000})
     assert observations == [
-        {"pd_visibility_waiting_requests": 0},
-        {"pd_handoff_incomplete_total": 1},
+        {"pd_visibility_waiting_requests": 0, "pd_loading_requests": 0},
+        {"pd_loading_requests": 1},
+        {"pd_loading_requests": 2},
+        {"pd_handoff_incomplete_total": 1, "pd_loading_requests": 1},
         {
             "pd_kv_handoff_seconds": 0.08,
             "pd_handoff_observed_total": 1,
             "pd_worker_ready_spread_seconds": 0.03,
+            "pd_kv_load_seconds": 0.5,
+            "pd_loading_requests": 0,
         },
     ]
 
@@ -4196,7 +4624,7 @@ def test_deferred_visibility_tracks_distinct_wait_intervals(decode_visibility):
     second.status = "aborted"
     sched.request_finished(second, [])
     assert obs == [
-        {"pd_visibility_waiting_requests": 0},
+        {"pd_visibility_waiting_requests": 0, "pd_loading_requests": 0},
         {"pd_visibility_waiting_requests": 1},
         {"pd_visibility_waiting_requests": 2},
         {
@@ -4248,7 +4676,7 @@ def test_deferred_visibility_closes_on_scheduler_exit(
         sched.request_finished(req, [])
         assert req.request_id not in sched._pd_handoff._requests
     assert [v for v in obs if "pd_visibility_waiting_requests" in v] == [
-        {"pd_visibility_waiting_requests": 0},
+        {"pd_visibility_waiting_requests": 0, "pd_loading_requests": 0},
         {"pd_visibility_waiting_requests": 1},
         {
             "pd_visibility_waiting_requests": 0,
@@ -4266,6 +4694,29 @@ def test_visibility_timeout_remains_functional_with_metrics_disabled(decode_visi
     clock[0] += 5
     assert sched.get_num_new_matched_tokens(req, 0) == (0, False)
     assert not sched._pd_wait_since and not obs
+
+
+@pytest.mark.parametrize("exit_path", ["cancelled", "timeout", "shutdown"])
+def test_active_pd_load_closes_on_scheduler_exit(decode_visibility, exit_path):
+    sched, req, obs, clock = decode_visibility
+    tracker = sched._pd_handoff
+    tracker.register(req.request_id, req.kv_transfer_params)
+    tracker.expect_workers(req.request_id, 2)
+    tracker.worker_report(req.request_id, {0: 101})
+    if exit_path == "cancelled":
+        req.status = "aborted"
+        sched.request_finished(req, [])
+    elif exit_path == "timeout":
+        assert sched.get_num_new_matched_tokens(req, 0) == (None, False)
+        clock[0] += sched.pd_wait_timeout_s
+        assert sched.get_num_new_matched_tokens(req, 0) == (0, False)
+    else:
+        sched.shutdown()
+    tracker.worker_report(req.request_id, {1: 102})
+    assert [
+        row["pd_loading_requests"] for row in obs if "pd_loading_requests" in row
+    ] == [0, 1, 0]
+    assert all("pd_kv_load_seconds" not in row for row in obs)
 
 
 def test_waiting_visibility_gauge_keep_one_prom_series_across_drain_roles():
@@ -4294,7 +4745,9 @@ def test_new_scheduler_histograms_start_empty_and_first_worker_drained_event_cou
 
     _reset_fakes()
     config = _metrics_config()
-    names = PD_SCHEDULER_METRICS - {PD_VISIBILITY_WAITING}
+    names = {
+        entry["name"] for entry in DEFAULT_METRICS_CONFIG["histogram"]
+    }.intersection(PD_SCHEDULER_METRICS)
     config["histogram"].extend(
         {"name": name, "documentation": name, "buckets": [1, 2]} for name in names
     )
@@ -4318,6 +4771,114 @@ def test_new_scheduler_histograms_start_empty_and_first_worker_drained_event_cou
     child = histogram.children[("scheduler",)]
     assert sum(bucket.value for bucket in child._buckets) == 1
     assert child._sum.value == 1.25
+
+
+def test_profiler_metrics_real_prometheus_exposition():
+    from functools import partial
+
+    from prometheus_client import (
+        CollectorRegistry,
+        Counter,
+        Gauge,
+        Histogram,
+        generate_latest,
+    )
+    from prometheus_client.parser import text_string_to_metric_families
+
+    scheduler_counters = {
+        "scheduler_load_bytes_total",
+        "scheduler_save_bytes_total",
+        "prefix_query_full_hit_requests_total",
+        "prefix_query_partial_hit_requests_total",
+        "prefix_query_miss_requests_total",
+    }
+    counters = scheduler_counters | {"load_requests_num", "load_blocks_num"}
+    gauges = {"pd_loading_requests", "pending_load_tasks", "pending_dump_tasks"}
+    histograms = {"pd_kv_load_seconds", "pd_prefill_save_wait_seconds", "load_duration"}
+    scheduler = scheduler_counters | {
+        "pd_loading_requests",
+        "pd_kv_load_seconds",
+        "pd_prefill_save_wait_seconds",
+    }
+    registry = CollectorRegistry()
+    metric_types = {
+        FakeCounter: partial(Counter, registry=registry),
+        FakeGauge: partial(Gauge, registry=registry),
+        FakeHistogram: partial(Histogram, registry=registry),
+    }
+    prom = UCMPromMetrics(_vllm_config(), metric_types, [], {0: []})
+    assert (
+        registry.get_sample_value(
+            "ucm:pd_loading_requests", {"worker_rank": "scheduler"}
+        )
+        == 0
+    )
+
+    definitions = get_vllm_connector_metric_definitions(DEFAULT_METRICS_CONFIG)
+    by_name = {d.name: d for d in definitions}
+    for name in gauges:
+        assert by_name[name].multiprocess_mode == "livemostrecent"
+    for name in ("pd_kv_load_seconds", "pd_prefill_save_wait_seconds"):
+        assert by_name[name].buckets == by_name["pd_kv_handoff_seconds"].buckets
+    assert by_name["load_duration"].buckets == (
+        0.1,
+        0.5,
+        1,
+        2,
+        5,
+        10,
+        20,
+        50,
+        100,
+        200,
+        500,
+        1000,
+        2000,
+        5000,
+        10000,
+    )
+
+    snapshot = UCMConnectorStats.from_ucm_snapshot(
+        dict.fromkeys(counters, 2),
+        dict.fromkeys(gauges, 2),
+        {name: ([1] + [0] * len(by_name[name].buckets), 0.001) for name in histograms},
+        7,
+        definitions,
+    )
+    snapshot.aggregate(
+        UCMConnectorStats.from_ucm_snapshot(
+            dict.fromkeys(scheduler_counters, 1), {}, {}, "scheduler", definitions
+        )
+    )
+    prom.observe(snapshot.data)
+    exposition = generate_latest(registry).decode()
+    for family in text_string_to_metric_families(exposition):
+        assert all(
+            math.isfinite(sample.value) and sample.value >= 0
+            for sample in family.samples
+        )
+    for metric_type, names in (
+        ("counter", counters),
+        ("gauge", gauges),
+        ("histogram", histograms),
+    ):
+        for name in names:
+            # prometheus_client adds _total to Counter samples without that suffix.
+            family_name = "ucm:" + name
+            if metric_type == "counter" and not name.endswith("_total"):
+                family_name += "_total"
+            assert f"# HELP {family_name} {by_name[name].documentation}\n" in exposition
+            assert f"# TYPE {family_name} {metric_type}\n" in exposition
+            sample = family_name + ("_count" if metric_type == "histogram" else "")
+            owner = "scheduler" if name in scheduler else "7"
+            expected = (
+                1
+                if metric_type == "histogram"
+                else 3 if name in scheduler_counters else 2
+            )
+            assert registry.get_sample_value(sample, {"worker_rank": owner}) == expected
+            other = "7" if name in scheduler else "scheduler"
+            assert registry.get_sample_value(sample, {"worker_rank": other}) is None
 
 
 def test_ready_spread_excludes_skipped_ranks_and_accepts_equal_ready_times():

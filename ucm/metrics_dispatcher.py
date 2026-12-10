@@ -45,6 +45,9 @@ _DISPATCHER_LOCK = threading.Lock()
 class MetricsDispatcher:
     def __init__(self, config: dict[str, Any] | None):
         self.config = config or {}
+        # UniProc's worker and scheduler drain the same process-local buffer.
+        # A scheduler in a separate process has no worker rank here.
+        self.local_worker_rank: int | None = None
         self._definitions = get_metric_definitions(self.config)
         self._definitions_by_name = {
             definition.name: definition for definition in self._definitions

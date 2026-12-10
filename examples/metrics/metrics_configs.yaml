@@ -19,6 +19,20 @@ consumers:
 
 # Counter metrics configuration
 counter:
+  - name: "scheduler_load_bytes_total"
+    documentation: "Logical KV bytes scheduled for loading, counting each distinct KV shard once"
+  - name: "scheduler_save_bytes_total"
+    documentation: "Logical KV bytes scheduled for saving, counting each distinct KV shard once"
+  - name: "prefix_query_full_hit_requests_total"
+    documentation: "Prefix queries with external hits covering all reusable full blocks together with local hits"
+  - name: "prefix_query_partial_hit_requests_total"
+    documentation: "Prefix queries with external hits covering only part of the reusable full blocks together with local hits"
+  - name: "prefix_query_miss_requests_total"
+    documentation: "Prefix queries with no external KV hit"
+  - name: "load_requests_num"
+    documentation: "Requests successfully loaded by this worker"
+  - name: "load_blocks_num"
+    documentation: "KV blocks successfully loaded by this worker"
   - name: "pd_handoff_observed_total"
     documentation: "D receive attempts with a valid P-to-last-worker handoff observation"
   - name: "pd_handoff_no_external_load_total"
@@ -202,6 +216,14 @@ counter:
     documentation: "Number of Posix open failures"
   - name: "posix_io_errors_total"
     documentation: "Number of Posix read, write, or AIO completion failures"
+  - name: "posix_handle_cache_hit_total"
+    documentation: "Number of Posix load handle-cache hits"
+  - name: "posix_handle_cache_miss_total"
+    documentation: "Number of Posix load handle-cache misses"
+  - name: "posix_handle_cache_evict_total"
+    documentation: "Number of Posix load handle-cache CLOCK evictions"
+  - name: "posix_handle_cache_bypass_total"
+    documentation: "Number of Posix load opens that skipped the handle cache"
 
   # -- YuanRong stage: successful shard source and resource-log counters ----
   - name: "yuanrong_load_success_shards_total"
@@ -405,6 +427,15 @@ counter:
 
 # Gauge metrics configuration
 gauge:
+  - name: "pd_loading_requests"
+    documentation: "Current D requests dispatched for KV loading and awaiting worker reports"
+    multiprocess_mode: "livemostrecent"
+  - name: "pending_load_tasks"
+    documentation: "Asynchronous KV load tasks pending completion on this worker"
+    multiprocess_mode: "livemostrecent"
+  - name: "pending_dump_tasks"
+    documentation: "Asynchronous KV dump tasks pending completion on this worker"
+    multiprocess_mode: "livemostrecent"
   - name: "pd_visibility_waiting_requests"
     documentation: "Current D requests deferred because shared KV is not yet visible, counted once per request"
     multiprocess_mode: "livemostrecent"
@@ -527,6 +558,15 @@ gauge:
 
 # Histogram metrics configuration
 histogram:
+  - name: "pd_kv_load_seconds"
+    documentation: "D scheduler dispatch to receipt of the last participating worker report for a successful external KV load (seconds)"
+    buckets: [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 480, 600]
+  - name: "pd_prefill_save_wait_seconds"
+    documentation: "Time a P request spent blocked waiting for its KV save to complete (seconds)"
+    buckets: [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 480, 600]
+  - name: "load_duration"
+    documentation: "Worker wall time from starting a KV load to successful completion (ms)"
+    buckets: [0.1, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000]
   - name: "pd_kv_handoff_seconds"
     documentation: "Successful P prefill completion to the last participating D worker declaring KV ready (seconds)"
     buckets: [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 480, 600]
@@ -833,6 +873,12 @@ histogram:
     buckets: [0.01, 0.05, 0.1, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000]
   - name: "connector_clear_connector_metadata_duration_ms"
     documentation: "Wall-clock duration of UCMConnector.clear_connector_metadata invoked by vLLM (ms)"
+    buckets: [0.01, 0.05, 0.1, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000]
+  - name: "connector_get_handshake_metadata_duration_ms"
+    documentation: "Wall-clock duration of UCMConnector.get_handshake_metadata invoked by vLLM (ms)"
+    buckets: [0.01, 0.05, 0.1, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000]
+  - name: "connector_set_xfer_handshake_metadata_pp_aware_duration_ms"
+    documentation: "Wall-clock duration of UCMConnector.set_xfer_handshake_metadata_pp_aware invoked by vLLM (ms)"
     buckets: [0.01, 0.05, 0.1, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000]
   - name: "connector_get_block_ids_with_load_errors_duration_ms"
     documentation: "Wall-clock duration of UCMConnector.get_block_ids_with_load_errors invoked by vLLM (ms)"

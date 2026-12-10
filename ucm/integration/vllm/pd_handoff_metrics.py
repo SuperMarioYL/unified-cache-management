@@ -6,11 +6,20 @@ from typing import Any, Callable
 
 
 PD_VISIBILITY_WAITING = "pd_visibility_waiting_requests"
+PD_LOADING_REQUESTS = "pd_loading_requests"
 PD_WORKER_READY_SPREAD = "pd_worker_ready_spread_seconds"
 PD_SCHEDULER_METRICS = frozenset(
     {
         PD_VISIBILITY_WAITING,
+        PD_LOADING_REQUESTS,
         PD_WORKER_READY_SPREAD,
+        "pd_kv_load_seconds",
+        "pd_prefill_save_wait_seconds",
+        "scheduler_load_bytes_total",
+        "scheduler_save_bytes_total",
+        "prefix_query_full_hit_requests_total",
+        "prefix_query_partial_hit_requests_total",
+        "prefix_query_miss_requests_total",
         *(
             f"pd_visibility_deferred_{reason}_seconds"
             for reason in (
@@ -29,6 +38,8 @@ PD_SCHEDULER_METRICS = frozenset(
 class _Handoff:
     prefill_done_ns: int | None
     first_lookup: float | None = None
+    dispatch_mono: float | None = None
+    loading: bool = False
     visible: bool = False
     finished: bool = False
     retire_after_outcome: bool = False
@@ -43,7 +54,8 @@ class PDHandoffMetrics:
     def __init__(self, record: Callable[[dict], None]):
         self._record = record
         self._requests: dict[str, _Handoff] = {}
-        self.waiting_changed(0)
+        self._loading_requests: set[str] = set()
+        self._record({PD_VISIBILITY_WAITING: 0, PD_LOADING_REQUESTS: 0})
 
     def waiting_changed(self, count: int) -> None:
         self._record({PD_VISIBILITY_WAITING: count})
@@ -86,14 +98,19 @@ class PDHandoffMetrics:
 
     def expect_workers(self, request_id: str, count: int) -> bool:
         request = self._requests.get(request_id)
-        if request is None or request.finished:
+        if request is None or request.finished or count <= 0:
             return False
-        request.workers = count
+        if not request.loading:
+            request.workers = count
+            request.dispatch_mono = time.monotonic()
+            request.loading = True
+            self._loading_requests.add(request_id)
+            self._record({PD_LOADING_REQUESTS: len(self._loading_requests)})
         return True
 
     def worker_report(self, request_id: str, ready_by_rank: dict[int, int]) -> None:
         request = self._requests.get(request_id)
-        if request is None or request.finished or not request.workers:
+        if request is None or request.finished or request.dispatch_mono is None:
             return
         for rank, timestamp in ready_by_rank.items():
             request.ready_by_rank.setdefault(rank, timestamp)
@@ -102,26 +119,42 @@ class PDHandoffMetrics:
         ready_ns = max(request.ready_by_rank.values())
         if len(request.ready_by_rank) != request.workers:
             self.outcome(request_id, "incomplete")
-        elif not ready_ns:
+            return
+        if ready_ns <= 0:
             self.outcome(request_id, "no_external_load")
-        elif request.prefill_done_ns is None:
-            self.outcome(request_id, "missing_timestamp")
+            return
+
+        # Reports reach this scheduler even if the proxy omitted P's timestamp.
+        load_elapsed = max(0.0, time.monotonic() - request.dispatch_mono)
+        if request.prefill_done_ns is None:
+            self.outcome(request_id, "missing_timestamp", load_elapsed=load_elapsed)
         elif any(
             timestamp and timestamp < request.prefill_done_ns
             for timestamp in request.ready_by_rank.values()
         ):
-            self.outcome(request_id, "clock_order")
+            self.outcome(request_id, "clock_order", load_elapsed=load_elapsed)
         else:
             elapsed = (ready_ns - request.prefill_done_ns) / 1e9
-            self.outcome(request_id, "observed", elapsed)
+            self.outcome(request_id, "observed", elapsed, load_elapsed=load_elapsed)
 
     def outcome(
-        self, request_id: str, reason: str, elapsed: float | None = None
+        self,
+        request_id: str,
+        reason: str,
+        elapsed: float | None = None,
+        *,
+        load_elapsed: float | None = None,
     ) -> None:
         request = self._requests.get(request_id)
         if request is not None and not request.finished:
             request.finished = True
             stats = {f"pd_handoff_{reason}_total": 1.0}
+            if request.loading:
+                request.loading = False
+                self._loading_requests.remove(request_id)
+                stats[PD_LOADING_REQUESTS] = len(self._loading_requests)
+            if load_elapsed is not None:
+                stats["pd_kv_load_seconds"] = load_elapsed
             if elapsed is not None:
                 stats["pd_kv_handoff_seconds"] = elapsed
                 loaded = [
@@ -156,3 +189,9 @@ class PDHandoffMetrics:
     def retire(self, request_id: str) -> None:
         self.outcome(request_id, "incomplete")
         self._requests.pop(request_id, None)
+
+    def shutdown(self) -> None:
+        self._requests.clear()
+        if self._loading_requests:
+            self._loading_requests.clear()
+            self._record({PD_LOADING_REQUESTS: 0})
