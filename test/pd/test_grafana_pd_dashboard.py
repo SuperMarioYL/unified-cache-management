@@ -4,26 +4,45 @@ from itertools import combinations
 from pathlib import Path
 
 import pytest
+import yaml
 
-
-DASHBOARD = Path(__file__).resolve().parents[2] / "examples/metrics/grafana_pd.json"
+METRICS = Path(__file__).resolve().parents[2] / "examples/metrics"
+DASHBOARD = METRICS / "grafana_pd.json"
 SELECTOR = re.compile(r"([a-zA-Z_:][a-zA-Z0-9_:]*)\{([^{}]*)\}")
 
 
 @pytest.fixture(scope="module")
-def top_level_panels():
-    return json.loads(DASHBOARD.read_text())["panels"]
+def dashboard():
+    return json.loads(DASHBOARD.read_text())
 
 
-def panel_url(panel_id):
+@pytest.fixture(scope="module")
+def top_level_panels(dashboard):
+    return dashboard["panels"]
+
+
+@pytest.fixture(scope="module")
+def metric_panels(top_level_panels):
+    return {
+        p["id"]: p
+        for row in top_level_panels
+        for p in (row, *row.get("panels", []))
+        if p.get("targets")
+    }
+
+
+def panel_url(panel_id, variables):
     return (
         f"d/${{__dashboard.uid}}/pd?viewPanel={panel_id}"
         "&from=${__from}&to=${__to}"
-        "&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${backend:queryparam}"
+        + "".join(f"&${{{v['name']}:queryparam}}" for v in variables)
     )
 
 
-def test_every_metric_links_to_its_own_explanation_and_back(top_level_panels):
+def test_every_metric_links_to_its_own_explanation_and_back(
+    dashboard, top_level_panels
+):
+    variables = dashboard["templating"]["list"]
     panels = [
         panel for item in top_level_panels for panel in (item, *item.get("panels", []))
     ]
@@ -38,11 +57,11 @@ def test_every_metric_links_to_its_own_explanation_and_back(top_level_panels):
         note = notes[metric["id"] + 100]
         (link,) = metric["links"]
         assert link in metric["fieldConfig"]["defaults"]["links"]
-        assert link["url"] == panel_url(note["id"])
+        assert link["url"] == panel_url(note["id"], variables)
         assert note["type"] == "text"
         assert note["options"]["mode"] == "markdown"
         assert link["title"] == note["title"]
-        assert note["links"][0]["url"] == panel_url(metric["id"])
+        assert note["links"][0]["url"] == panel_url(metric["id"], variables)
         pos = note["gridPos"]
         assert (pos["w"], pos["h"]) == (12, 9) and pos["x"] in (0, 12)
 
@@ -86,11 +105,7 @@ def test_profiler_panels_query_the_expected_series_and_roles(top_level_panels):
             for name, matchers in selectors:
                 found.add(name)
                 labels = {matcher.strip() for matcher in matchers.split(",")}
-                assert {
-                    'pd_backend=~"$backend"',
-                    'job=~"$job"',
-                    f'pd_role="{series[name]}"',
-                } <= labels
+                assert f'instance="${series[name]}_instance"' in labels
                 if panel_id in (38, 39, 40, 42, 43):
                     assert 'worker_rank="scheduler"' in labels, (panel_id, name)
                 else:
@@ -154,18 +169,18 @@ def test_grid_positions_do_not_overlap_within_the_same_row(top_level_panels):
 
 def test_joint_diagnostics_and_engine_panels_are_grouped(top_level_panels):
     rows = {p["id"]: p for p in top_level_panels if p["type"] == "row"}
-    assert list(rows) == [13, 46, 26, 1, 31, 37, 7, 18, 90]
+    assert list(rows) == [13, 46, 26, 1, 31, 37, 7, 90]
     assert rows[46]["title"] == "P/D 联合诊断 · 瓶颈归因与干扰分析"
     assert rows[26]["title"] == "vLLM 引擎 · P/D 吞吐、ITL、水位与调度等待"
-    for y, row_id in enumerate((46, 26, 1, 31, 37, 7, 18, 90), start=24):
+    for y, row_id in enumerate((46, 26, 1, 31, 37, 7, 90), start=28):
         assert rows[row_id]["collapsed"] is True
         assert rows[row_id]["gridPos"] == {"x": 0, "y": y, "w": 24, "h": 1}
 
     assert [p["id"] for p in rows[26]["panels"][:4]] == [27, 28, 29, 30]
+    assert [p["id"] for p in rows[90]["panels"][31:41]] == list(range(147, 157))
     new_groups = (
-        (rows[46]["panels"][:6], range(47, 53), 25, 8),
-        (rows[26]["panels"][4:8], range(53, 57), 41, 8),
-        (rows[90]["panels"][36:46], range(147, 157), 193, 9),
+        (rows[46]["panels"][:6], range(47, 53), 29, 8),
+        (rows[26]["panels"][4:8], range(53, 57), 45, 8),
     )
     for panels, ids, first_y, height in new_groups:
         assert [p["id"] for p in panels] == list(ids)
@@ -203,7 +218,7 @@ def test_joint_and_engine_queries_use_the_expected_series(top_level_panels):
             | mean(load, "d")
             | mean(first_token, "proxy"),
         ],
-        48: [itl, read, {"mooncake_te_read_bytes_total": "d-te"}],
+        48: [itl, read],
         49: [
             quantile(http, "proxy"),
             quantile("ucm:pd_prefill_save_wait_seconds", "p"),
@@ -253,10 +268,14 @@ def test_joint_and_engine_queries_use_the_expected_series(top_level_panels):
             for name, matchers in selectors:
                 labels = {m.strip() for m in matchers.split(",")}
                 role = series[name]
-                role_matcher = (
-                    'pd_role=~"p|d"' if role == "p|d" else f'pd_role="{role}"'
-                )
-                assert {role_matcher, 'pd_backend=~"$backend"', 'job=~"$job"'} <= labels
+                if role == "p|d":
+                    assert (
+                        'instance="$p_instance"' in expr
+                        and 'instance="$d_instance"' in expr
+                    )
+                    assert "by (instance)" in expr
+                elif role != "proxy":
+                    assert f'instance="${role}_instance"' in labels
                 metric = re.sub(r"_(sum|count|bucket)$", "", name)
                 if metric in scheduler_metrics:
                     assert 'worker_rank="scheduler"' in labels, (panel_id, ref_id, name)
@@ -267,7 +286,7 @@ def test_joint_and_engine_queries_use_the_expected_series(top_level_panels):
                     {"A": 0.5, "B": 0.95, "C": 0.99}[ref_id] if panel_id == 53 else 0.95
                 )
                 assert f"histogram_quantile({quantile}," in expr
-                guard = re.split(r"\band\s+on\s*\(\s*pd_backend\s*\)", expr)
+                guard = expr.split("and on ()")
                 assert len(guard) == 2 and "_count{" in guard[1] and "> 0" in guard[1]
                 if series == itl:
                     assert re.search(r"\*\s*1000\b", expr)
@@ -279,7 +298,7 @@ def test_joint_and_engine_queries_use_the_expected_series(top_level_panels):
 def test_joint_and_engine_panel_axes(top_level_panels):
     expected_axes = {
         47: ("s", {"D": "percentunit"}),
-        48: ("ms", {"B": "short", "C": "short"}),
+        48: ("ms", {"B": "short"}),
         49: ("s", {"C": "short"}),
         50: ("s", {"C": "short", "D": "short"}),
         51: ("short", {"C": "short"}),
@@ -327,7 +346,10 @@ def test_engine_stages_lengths_and_per_replica_gauges(top_level_panels):
     (stages,) = panels[57]["targets"]
     stage_expr = stages["expr"]
     name, matchers = SELECTOR.findall(stage_expr)[0]
-    assert name == "vllm:num_requests_kv_fetch_by_stage" and 'pd_role="d"' in matchers
+    assert (
+        name == "vllm:num_requests_kv_fetch_by_stage"
+        and 'instance="$d_instance"' in matchers
+    )
     assert {"waiting_to_start", "in_progress", "completed_waiting"} == set(
         re.search(r'stage=~"([^"]+)"', matchers).group(1).split("|")
     )
@@ -342,9 +364,10 @@ def test_engine_stages_lengths_and_per_replica_gauges(top_level_panels):
         family = bucket[0].removesuffix("_bucket")
         role = "p" if family == "vllm:request_prompt_tokens" else "d"
         assert (
-            count == (family + "_count", bucket[1]) and f'pd_role="{role}"' in bucket[1]
+            count == (family + "_count", bucket[1])
+            and f'instance="${role}_instance"' in bucket[1]
         )
-        assert "and on (pd_backend)" in expr and "> 0" in expr
+        assert "and on ()" in expr and "> 0" in expr
         length_targets.add((bound, family))
     assert length_targets == {
         (bound, name)
@@ -357,13 +380,11 @@ def test_engine_stages_lengths_and_per_replica_gauges(top_level_panels):
         (60, "vllm:kv_cache_usage_perc"),
     ):
         (target,) = panels[panel_id]["targets"]
-        # Each scraped engine gauge remains one series, including across selected jobs.
-        match = SELECTOR.fullmatch(target["expr"])
-        assert match and match.group(1) == name
-        assert {'pd_backend=~"$backend"', 'job=~"$job"', 'pd_role=~"p|d"'} <= {
-            label.strip() for label in match.group(2).split(",")
+        # Preserve the engine labels when combining both instances.
+        assert set(target["expr"].split(" or ")) == {
+            f'{name}{{job="$job",instance="${side}_instance"}}' for side in ("p", "d")
         }
-        for label in ("pd_backend", "pd_role", "job", "instance", "engine"):
+        for label in ("instance", "engine"):
             assert "{{" + label + "}}" in target["legendFormat"]
 
 
@@ -393,12 +414,14 @@ def test_sample_counts_match_their_p95_population(top_level_panels):
             ((name, filters),) = SELECTOR.findall(expr)
             assert name == bucket.removesuffix("_bucket") + "_count"
             assert set(filters.split(",")) == set(labels.split(","))
-            assert "sum by (pd_backend)" in expr and "increase(" in expr
+            assert "sum(increase(" in expr
             assert "[$__rate_interval]" in expr and "[$__rate_interval]" in source
             assert " or " not in expr and "> 0" not in expr
 
 
-def test_request_length_distribution_uses_each_roles_own_sample_count(top_level_panels):
+def test_request_length_distribution_uses_each_roles_own_sample_count(
+    top_level_panels,
+):
     panel = next(
         p for row in top_level_panels for p in row.get("panels", []) if p["id"] == 63
     )
@@ -413,9 +436,70 @@ def test_request_length_distribution_uses_each_roles_own_sample_count(top_level_
     ):
         (bucket, selected), (count, total) = SELECTOR.findall(expr)
         assert bucket == family + "_bucket" and count == family + "_count"
-        labels = {'job=~"$job"', 'pd_backend=~"$backend"', f'pd_role="{role}"'}
+        labels = {'job="$job"', f'instance="${role}_instance"'}
         assert set(total.split(",")) == labels
         assert set(selected.split(",")) == labels | {'le!="+Inf"'}
         assert expr.count("[$__range]") == 2 and expr.count("increase(") == 2
-        assert "sum by (pd_backend, pd_role, le)" in expr
-        assert "on (pd_backend, pd_role) group_left" in expr and "> 0" in expr
+        assert "sum by (instance, le)" in expr
+        assert "on (instance) group_left" in expr and "> 0" in expr
+
+
+def test_shared_job_uses_only_native_target_labels(dashboard):
+    assert dashboard["uid"] == "ucm-pd-handoff"
+    assert not re.search(r"pd_backend|pd_role|\$backend", json.dumps(dashboard))
+    variables = {v["name"]: v for v in dashboard["templating"]["list"]}
+    assert variables.keys() == {"DS_PROMETHEUS", "job", "p_instance", "d_instance"}
+    assert variables["job"]["query"]["query"] == "label_values(up, job)"
+    for name in ("p_instance", "d_instance"):
+        query = variables[name]["query"]["query"]
+        assert 'up{job="$job"' in query and query.endswith(", instance)")
+    assert 'instance!="$p_instance"' in variables["d_instance"]["query"]["query"]
+    assert all(
+        not v.get("multi") and not v.get("includeAll") for v in variables.values()
+    )
+
+    config = yaml.safe_load((METRICS / "prometheus_pd.yaml").read_text())
+    (job,) = config["scrape_configs"]
+    assert job["job_name"] == variables["job"]["current"]["value"]
+    (group,) = job["static_configs"]
+    assert "labels" not in group and len(set(group["targets"])) == 3
+    instances = {variables[k]["current"]["value"] for k in ("p_instance", "d_instance")}
+    assert len(instances) == 2 and instances < set(group["targets"])
+
+
+def test_shared_job_scopes_every_query_to_the_selected_deployment(metric_panels):
+    instances = {'instance="$p_instance"', 'instance="$d_instance"'}
+    for panel in metric_panels.values():
+        for target in panel["targets"]:
+            for name, matchers in SELECTOR.findall(target["expr"]):
+                labels = set(matchers.split(","))
+                assert 'job="$job"' in labels
+                if name.startswith("pd_proxy_"):
+                    assert 'backend="ucm"' in labels and "instance" not in matchers
+                else:
+                    assert len(labels & instances) == 1
+
+    # A successful engine scrape alone says nothing about proxy coverage.
+    proxy = metric_panels[66]["targets"][0]["expr"]
+    assert "pd_proxy_requests_total{" in proxy and "by (instance)" in proxy
+    for panel_id in (29, 30):
+        for target in metric_panels[panel_id]["targets"]:
+            assert all(matcher in target["expr"] for matcher in instances)
+            assert re.search(r"by \([^)]*\binstance\b", target["expr"])
+
+
+def test_shared_job_handoff_summary_distinguishes_totals_and_window_samples(
+    metric_panels,
+):
+    count = 'ucm:pd_kv_handoff_seconds_count{job="$job",instance="$d_instance"}'
+    bucket = count.replace("_count{", "_bucket{")
+    for panel_id in (5, 67, 68):
+        assert metric_panels[panel_id]["targets"][0]["instant"]
+    assert metric_panels[67]["targets"][0]["expr"] == f"sum({count})"
+    increase = f"sum(increase({count}[$__range]))"
+    assert metric_panels[5]["targets"][0]["expr"] == increase
+    p95 = metric_panels[68]["targets"][0]["expr"]
+    assert (
+        f"histogram_quantile(0.95, sum by (le) (increase({bucket}[$__range])))" in p95
+    )
+    assert f"and on () ({increase} > 0)" in p95
