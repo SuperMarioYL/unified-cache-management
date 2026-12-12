@@ -1,5 +1,5 @@
-# One job per UCM deployment. Keep the default host:port instance labels.
-# Select the two engine instances in Grafana. Proxy metrics use the same job.
+# One job per P/D deployment. Replace the example hostnames and ports.
+# Scrape each registry once. Grafana uses the default host:port instances.
 global:
   scrape_interval: 5s
 
@@ -8,5 +8,13 @@ scrape_configs:
     static_configs:
       - targets:
           - "ucm-p:8100"      # Prefill
+          # - "ucm-p2:8100"
           - "ucm-d:8200"      # Decode
+          # - "ucm-d2:8200"
           - "ucm-proxy:9000"  # Proxy
+          # - "ucm-proxy2:9000"
+          # Optional Mooncake Classic TE 0.3.14 metrics for a pull deployment.
+          # Enable MC_TE_METRIC=1 on each D worker. Set MC_TE_METRIC_HTTP_PORT
+          # per worker and add its HTTP address here, not the data transfer port.
+          # - "mooncake-d:9201"
+          # - "mooncake-d:9202"

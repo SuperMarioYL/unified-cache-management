@@ -7,19 +7,28 @@ Prefill（P）计算提示词的 KV 缓存，Decode（D）用它继续生成 tok
 | UCM 共享存储 | P 将提示词的 KV 块写入共享缓存。D 按提示词前缀查找并加载可见的块，缺失的部分可能需要重算。 | 将原始请求发给 D，并设置 `do_remote_prefill=true`。 |
 | Mooncake 直传（pull） | P 暂时保留待传的 KV 块。D 根据 P 返回的远端引擎和块信息，通过 Mooncake 从 P 拉取所需的 KV。 | 把 P 返回的 `kv_transfer_params` 转交给 D。 |
 
-## 用 Prometheus 和 Grafana 查看 UCM P/D
+## 用 Prometheus 和 Grafana 查看 P/D
 
-一套 UCM 部署只需一个 Prometheus job。将 P、D 的 vLLM API 和 proxy 的三个地址放进同一份 `targets` 列表。三个服务各自暴露 `/metrics`，即使 P 和 proxy 在同一台机器上，也要抓取两个端口。已抓取这三个地址时，直接使用现有配置即可。[单 job 采集示例](../../examples/metrics/prometheus_pd.yaml)
+[同一份大盘](../../examples/metrics/grafana_pd.json)（UID `ucm-pd-handoff`）支持 UCM 和 Mooncake。每套部署使用一个 Prometheus job，把 P、D 的 vLLM API、proxy 和可选的 Mooncake TE 指标地址加入同一份 `targets` 列表。每个服务都在自己的 HTTP 端口暴露 `/metrics`，同一份指标只抓取一次。[单 job 采集示例](../../examples/metrics/prometheus_pd.yaml)
 
-1. 在 P、D 开启 UCM 的 `enable_metrics` 和 `vllm_connector` 导出，保留 vLLM stats。启动 proxy 时指定 `--ucm-pd` 或 `--ucm-config`。[指标配置示例](../../examples/metrics/metrics_configs.yaml)
-2. 导入 [UCM P/D 大盘](../../examples/metrics/grafana_pd.json)（UID `ucm-pd-handoff`），选择数据源和部署 job。先选 Prefill instance，再选 Decode instance。候选项来自 `up`，请按部署拓扑确认两个引擎的地址，跳过 proxy。默认的 `instance` 为主机名或 IP 加端口。若配置了别名，选择实际别名，并确保三个目标的 `instance` 各不相同。
-3. 查看首行的 P、D 抓取状态和 Proxy 实例数。大盘按所选 job 查询 `pd_proxy_requests_total{backend="ucm"}`，按实例去重。一个 job 里有多个 UCM proxy 时，请求指标会合并。不要将独立部署的 proxy 混在同一 job 中。
+- **UCM** 在 P、D 开启 `enable_metrics` 和 `vllm_connector` 导出，保留 vLLM stats。启动 proxy 时指定 `--ucm-pd` 或 `--ucm-config`。仅使用 UCM 时无需增加 TE 端口。[指标配置示例](../../examples/metrics/metrics_configs.yaml)
+- **Mooncake pull** 使用 proxy 默认模式。要查看 TE 面板，还需[开启每个 D worker 的指标端口](#开启-mooncake-0314-的原生指标)，把这些端口逐一加入 Prometheus。只抓取 vLLM 和 proxy 时，仍能查看引擎和请求指标。
+
+导入大盘后选择一个部署 job。实例默认使用主机名或 IP 加端口，使用别名时应确保各目标的 `instance` 不同。所有实例下拉框均支持多选。
+
+| 选择项 | 如何选择 |
+| --- | --- |
+| Prefill instance、Decode instance | 先选 P，再选 D。列表来自 `up`，D 会排除已选的 P。只选对应角色的 vLLM API，跳过 proxy 和 TE 端口。 |
+| Proxy instance | 从 `pd_proxy_requests_total` 自动发现，默认全选。请求指标按 proxy 自带的 `backend` 分开统计 UCM 和 Mooncake。 |
+| Mooncake TE instance | 从 `mooncake_te_read_requests_total` 或 `mooncake_te_write_requests_total` 自动发现，默认全选。使用 pull 时选参与拉取的 D worker 指标地址，例如 `mooncake-d:9201`、`mooncake-d:9202`。 |
+
+吞吐量和交接次数按角色汇总，交接 P95 先合并所选 D 的直方图桶再计算。排队、缓存水位等面板保留实例维度。大盘无法从 D 的 API 地址推断其 TE 端口。对照面板 47、48 时，请分别选择处理同一批流量的引擎、proxy 和 TE 实例。
 
 短压测回看时，时间范围应覆盖请求前后的抓取点。**交接计数 · 结束时**是进程累计值，**交接增量**和**交接 P95**按整个所选时段计算。下方的趋势图保留 `$__rate_interval` 滚动窗口。如果首次抓到计数时已经是 4，后续一直为 4，Prometheus 只能看到增量为 0，无法还原这 4 次交接的时段分位数。
 
 ## 对比 UCM 与 Mooncake
 
-UCM P/D 大盘只展示一套 UCM 部署。需要对比 UCM 和 Mooncake 时，可以直接在 Prometheus 中按 `pd_backend` 和 `pd_role` 查询两组数据。[多后端采集示例](../../examples/metrics/prometheus_pd_comparison.yaml)中的标签只用于区分部署和角色，单 job 大盘无需配置这些标签。
+同一个 job 中可通过 proxy 的 `backend` 同时查看两组请求曲线。vLLM 引擎指标没有这个标签，跨实例合并的图会汇总所有选中的引擎。比较引擎性能时，请分别选择各组的 P、D 实例。若还要直接在 Prometheus 中按部署模式和角色查询，可以使用[带标签的多后端采集示例](../../examples/metrics/prometheus_pd_comparison.yaml)。大盘本身不要求 `pd_backend` 或 `pd_role`。
 
 两组使用本仓库的同一版 proxy 和相同的流式请求。先看 proxy 的 TTFT，再看从发出 D 请求到收到首个有效 token 的时间。这两个指标只使用 proxy 的单调时钟，原版 vLLM 和 vLLM Ascend 即可使用。后一个区间包含 D 排队、KV 加载、首次执行以及响应返回。
 
@@ -29,11 +38,11 @@ UCM P/D 大盘只展示一套 UCM 部署。需要对比 UCM 和 Mooncake 时，�
 
 1. UCM 组在 P 和 D 安装同一版 UCM，开启 `enable_metrics` 和 `vllm_connector` 导出，保留 vLLM stats。使用自定义白名单时，除 P/D 和 Store task 指标外，还需启用逻辑字节、前缀命中分类、worker 加载和任务积压指标。白名单中的 `load_requests_num`、`load_blocks_num` 在 `/metrics` 导出为带 `_total` 后缀的 Counter。[指标配置示例](../../examples/metrics/metrics_configs.yaml)
 2. Mooncake 组使用 `MooncakeConnectorV1` pull 和 Classic Transfer Engine 0.3.14，在 D worker 上开启下节的原生指标出口。两组分别启动 proxy，UCM 组加 `--ucm-pd` 或 `--ucm-config`，Mooncake 组使用默认模式。独立安装 proxy 时需安装 `prometheus-client`。
-3. 将对比采集示例中的主机名改成实际地址。对两组部署分别抓取 proxy、P 和 D 的 vLLM API，角色分别标记为 `proxy`、`p`、`d`。同一份引擎 registry 只配置一个抓取目标，以免重复累计 token 和等待人数。Mooncake 另抓每个 D worker 的独立 TE 端点，标记 `pd_role=d-te`。按 UCM D 生效的模式填写 `pd_backend=ucm-sync` 或 `ucm-async`。
+3. 如使用带标签的采集示例，将其中的主机名改成实际地址。对两组部署分别抓取 proxy、P 和 D 的 vLLM API，角色分别标记为 `proxy`、`p`、`d`。同一份引擎 registry 只配置一个抓取目标，以免重复累计 token 和等待人数。Mooncake 另抓每个 D worker 的独立 TE 端点，标记 `pd_role=d-te`。按 UCM D 生效的模式填写 `pd_backend=ucm-sync` 或 `ucm-async`。
 
-## 阅读 UCM P/D 大盘
+## 阅读 P/D 大盘
 
-大盘共有 53 个指标面板，每个面板都配有一张中文说明卡。点击面板标题旁的链接图标，可以查看采集端、统计口径和查询使用的 Prometheus 序列。点击说明卡标题旁的「查看原图」可回到对应面板。即使当前没有流量，也可以打开说明。
+大盘共有 59 个指标面板，每个面板都配有一张中文说明卡。点击面板标题旁的链接图标，可以查看采集端、统计口径和查询使用的 Prometheus 序列。点击说明卡标题旁的「查看原图」可回到对应面板。即使当前没有流量，也可以打开说明。
 
 先查看逻辑请求完成速率和流式 TTFT P95，再查看 P HTTP、P 回包到发 D、发 D 到首 token 的耗时。分段 P95 不可相加。趋势图的每个点取滚动窗口，统计卡和横条的时间范围见各自的指标说明。
 
@@ -47,8 +56,8 @@ UCM P/D 大盘只展示一套 UCM 部署。需要对比 UCM 和 Mooncake 时，�
 | P、D 调度排队 | 用当前等待请求数发现积压，用从入队到首次调度的 P95 看已完成观测的等待时间。D 的首次调度等待可能包含 KV 等待，因此与交接耗时有重叠。P95 根据引擎提供的桶插值，样本很少时优先查看旁边的均值。 |
 | D 的 token 间延迟（53） | ITL 测量首 token 之后，同一请求相邻两次引擎输出的时间间隔。P50、P95 和 P99 以毫秒显示。P50 稳定而 P99 升高时，可对照面板 48 查看长间隔是否集中在 KV 加载高峰。 |
 | P/D token 吞吐（54） | P 统计每秒处理的 prompt token，包含缓存命中部分。D 统计每秒生成的 token。在相同输入、输出长度分布下比较两条曲线，再用面板 27 的来源占比判断 P 实际计算了多少。 |
-| KV Cache 水位与抢占（55） | 分 P、D 查看各引擎的平均 KV Cache 使用率，以及该侧每秒发生的抢占次数。高水位若伴随持续抢占，可进一步查看该侧的等待人数。平均水位会掩盖个别实例已满的情况。 |
-| P/D 运行中请求数（56） | 分别汇总各侧引擎当前处于运行状态的请求数。结合面板 54 的 tok/s，可区分吞吐增加时并发是否也在增加。 |
+| KV Cache 水位与抢占（55） | 按实例查看各引擎的平均 KV Cache 使用率和每秒抢占次数。高水位若伴随持续抢占，可进一步查看该实例的等待人数。平均水位会掩盖个别引擎已满的情况。 |
+| P/D 运行中请求数（56） | 按实例汇总各引擎当前处于运行状态的请求数。结合面板 54 的 tok/s，可区分吞吐增加时并发是否也在增加。 |
 | D 异步 KV 加载阶段（57） | `waiting_to_start` 表示需要异步加载、尚未开始，`in_progress` 表示已经开始、尚未收到完成通知，`completed_waiting` 表示 KV 已就绪、请求还未运行。最后一段持续积压而加载延迟平稳时，优先看 D 的调度容量。此图依赖 D 端 KV consumer 导出 `vllm:num_requests_kv_fetch_by_stage`；vLLM 0.18 原生版本缺少该指标，面板会留空。同步加载也应结合面板 38 解读。 |
 | P 输入与 D 实际输出长度（58、63） | 面板 58 用滚动窗口的 P50、P95 看负载何时发生变化。面板 63 用所选时段的完整分桶查看累积分布。例如 P 端上限 2048 的占比是 80%，表示约八成输入不超过 2048 token。D 端按引擎实际生成长度统计，两端分别以本角色结束的请求为样本。 |
 | 各副本排队与 KV 水位（59、60） | 在同一 job 内按 `instance` 和 `engine` 对照两图，可定位哪一个引擎同时出现排队和高水位。只抓取每份独立 registry 一次；若旧 exporter 缺少 `engine` 标签，读数精度限于它实际暴露的实例。 |
@@ -68,8 +77,8 @@ UCM P/D 大盘只展示一套 UCM 部署。需要对比 UCM 和 Mooncake 时，�
 
 | 联合诊断面板 | 如何读数 |
 | --- | --- |
-| TTFT 均值构成与 UCM 占比（47） | 比较正常成功、未重试或重算的单序列请求在 P HTTP、P 回包到发 D、发 D 到首 token 三段的均值。最后一段只统计收到有效流式输出的请求，三段也未覆盖发 P 前的开销。右轴用 UCM 可见性等待和本机加载的均值之和除以 D 首 token 段均值，仅在窗口内有外部加载等所需样本时出值。采样请求可能不同，两个内部计时区间也可能略有重叠，因此读数可超过 100%。 |
-| D 加载带宽与解码 ITL（48） | 对照 D 的 ITL P95（毫秒）和成功读取的 MiB/s。带宽按 D 端 Store 成功加载的字节数计算。带宽峰值与 ITL 尖刺重合时，可在相同解码并发下改变外部加载量，检验是否存在搬运干扰。 |
+| TTFT 均值构成与 UCM 占比（47） | 比较正常成功、未重试或重算的单序列请求在 P HTTP、P 回包到发 D、发 D 到首 token 三段的均值。最后一段只统计收到有效流式输出的请求，三段也未覆盖发 P 前的开销。右轴用 UCM 可见性等待和本机加载的均值之和除以 UCM proxy 的 D 首 token 段均值，仅在窗口内有外部加载等所需样本时出值。采样请求可能不同，两个内部计时区间也可能略有重叠，因此读数可超过 100%。 |
+| D 加载带宽与解码 ITL（48） | 对照 D 的 ITL P95（毫秒）和成功读取的 MiB/s。UCM 用 D 端 Store 成功加载的字节数，Mooncake 用所选 TE 端点的成功读字节数。带宽峰值与 ITL 尖刺重合时，可在相同解码并发下改变外部加载量，检验是否存在搬运干扰。 |
 | P 落盘反压与 Prefill HTTP（49） | 若 P HTTP P95 抬升，先看 P 单卡最大落盘积压，再看请求实际等待保存的 P95。积压与阻塞同时上升提示落盘可能拖慢请求释放。若阻塞接近零，可转查 P 排队和计算耗时。 |
 | D 加载并发、积压与慢尾（50） | 逐轮提高负载，观察活跃加载请求数、单卡最大积压与本机加载 P95 从何时开始一起上升。若多卡就绪时间差也拉大，可继续按 worker rank 排查单卡队列和耗时。就绪差只对有有效交接样本且至少两卡实际加载的请求出值。 |
 | Store/逻辑 KV 放大比与有效带宽（51） | 左轴分别用 D 读、P 写的 Store 完成字节速率除以对应的 scheduler 派发逻辑字节速率。短窗口会受提交与完成错位影响，磁盘或链路的物理流量须从相应设备采集。右轴用 D 派发的逻辑 MiB 除以同窗成功请求累计的加载秒数，并发请求各自贡献耗时。 |
@@ -99,13 +108,22 @@ export MC_TE_METRIC=1
 export MC_TE_METRIC_HTTP_PORT=9201
 ```
 
-D 是 pull 的发起端。TE 通过自己的 HTTP 端口导出指标。例如将 `mooncake-d:9201` 设为 Prometheus target，附上 `pd_backend=mooncake-pull` 和 `pd_role=d-te`。在 Prometheus 所在机器执行以下命令，发一条冷请求前后分别读取，确认成功读样本数和字节数均增加。
+D 是 pull 的发起端。将 `mooncake-d:9201` 加到同一个 job 的 `targets` 即可。这里的 9201 是 HTTP 指标端口，数据传输端口不能用于抓取。在 Prometheus 所在机器执行以下命令，发一条冷请求前后分别读取，确认成功读样本数和字节数均增加。
 
 ```bash
 curl -fsS http://mooncake-d:9201/metrics | grep -E '^mooncake_te_read_(bytes_total|latency_us_count)'
 ```
 
-同一网络命名空间内，每个 D worker 的 TE 进程需要不同的监听端口。由启动器分别传入端口，例如 `9201`、`9202`，并将各地址逐一加入抓取列表。独立 Pod IP 可以使用相同端口。共用端口时可能只有一个进程成功监听。对比速率前，在 Prometheus 中核对已配置、可达、实际暴露 TE 指标的目标数，三者都应等于本轮参与拉取的 D worker 数。漏采 worker 会使汇总吞吐偏低。一次基准轮次使用专用 D 实例，避免其他业务读操作进入计数。
+同一网络命名空间内，每个 D worker 的 TE 进程需要不同的监听端口。由启动器分别传入端口，例如 `9201`、`9202`，并将各地址逐一加入抓取列表。独立 Pod IP 可以使用相同端口。共用端口时可能只有一个进程成功监听。
+
+在大盘展开 **Mooncake TE · 采集覆盖、带宽与读写任务**。建议先核对端点数，再看带宽和耗时。
+
+| 面板 | 如何读数 |
+| --- | --- |
+| 端点覆盖（23） | 对比时段内发现的实例数、结束时可达的实例数和仍在上报 TE 指标的实例数。覆盖率以时段内发现数为分母。全程未采到的 worker 无法自动发现，即使显示 100%，也要与实际 worker 数核对。 |
+| 读写带宽（69） | 按方向汇总所选 TE 实例的成功传输量，单位为 MiB/s。pull 重点看 D 端读带宽，面板 11、48 也显示这条曲线。同一 TE 承载的其他业务也会被计入。 |
+| 成功任务耗时和大小（19、20） | 合并各 worker 的桶后计算耗时 P50、P95、P99 和任务大小 P50、P95。均值按成功任务数加权。没有成功任务的窗口留空。 |
+| 任务完成速率、失败与超时（21、22） | 分别查看读写的全部终态、成功、失败或取消、超时速率。一次 KV 拉取可能产生多个任务，任务速率与 proxy 的请求速率口径不同。 |
 
 `mooncake_te_read_latency_us` 原始单位为微秒，从 task 提交计到 TE 观察到完成，可能包含轮询等待。`mooncake_te_read_bytes_total` 只累计成功字节。`mooncake_te_read_requests_total` 包含成功、失败、取消及超时，`failures_total` 包含取消，超时由 `timeouts_total` 单列。在 Prometheus 中查询时，先按桶上界合并各 worker 的桶增速，再计算分位数并将微秒换算为毫秒。TE 0.3.13 的部署可继续查看 proxy 导出的请求指标。[Mooncake 0.3.14 指标定义](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/docs/source/design/transfer-engine/index.md#metrics)
 
