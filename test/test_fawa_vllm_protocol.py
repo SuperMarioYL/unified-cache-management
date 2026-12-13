@@ -27,7 +27,10 @@ def _engine_protocol():
         field=field,
         chain=chain,
         logger=Mock(),
-        RequestStatus=SimpleNamespace(WAITING_FOR_REMOTE_KVS="waiting"),
+        RequestStatus=SimpleNamespace(
+            WAITING_FOR_REMOTE_KVS="waiting", WAITING="new", PREEMPTED="preempted"
+        ),
+        KV_FETCH_COMPLETED_WAITING="completed",
     )
     for path, class_name, methods in (
         ("vllm/v1/outputs.py", "KVConnectorOutput", None),
@@ -37,10 +40,16 @@ def _engine_protocol():
             {"__init__", "aggregate"},
         ),
         ("vllm/v1/worker/gpu/kv_connector.py", "ActiveKVConnector", {"post_forward"}),
+        ("vllm/v1/core/kv_cache_manager.py", "KVCacheManager", {"allocate_slots"}),
         (
             "vllm/v1/core/sched/scheduler.py",
             "Scheduler",
-            {"_handle_failed_recving", "_handle_invalid_blocks"},
+            {
+                "_handle_failed_recving",
+                "_handle_invalid_blocks",
+                "_update_waiting_for_remote_kv",
+                "_update_from_kv_xfer_finished",
+            },
         ),
     ):
         ref = os.environ.get("VLLM_SOURCE_REF")

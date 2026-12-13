@@ -33,6 +33,14 @@ counter:
     documentation: "Requests successfully loaded by this worker"
   - name: "load_blocks_num"
     documentation: "KV blocks successfully loaded by this worker"
+  - name: "pd_parallel_ready_total"
+    documentation: "Successful parallel D receives after all participating workers complete"
+  - name: "pd_prefix_load_bytes_total"
+    documentation: "Successful D worker KV payload bytes in the parallel prefix load"
+  - name: "pd_delta_load_bytes_total"
+    documentation: "Successful D worker KV payload bytes in the parallel delta load"
+  - name: "pd_full_load_bytes_total"
+    documentation: "Successful D worker KV payload bytes in the parallel full load"
   - name: "pd_handoff_observed_total"
     documentation: "D receive attempts with a valid P-to-last-worker handoff observation"
   - name: "pd_handoff_no_external_load_total"
@@ -427,6 +435,9 @@ counter:
 
 # Gauge metrics configuration
 gauge:
+  - name: "pd_parallel_waiting_requests"
+    documentation: "Parallel D requests waiting for the complete shared prefix"
+    multiprocess_mode: livemostrecent
   - name: "pd_loading_requests"
     documentation: "Current D requests dispatched for KV loading and awaiting worker reports"
     multiprocess_mode: "livemostrecent"
@@ -558,6 +569,21 @@ gauge:
 
 # Histogram metrics configuration
 histogram:
+  - name: "pd_parallel_visibility_seconds"
+    documentation: "Time from first incomplete D lookup until the full parallel KV target is visible (seconds)"
+    buckets: [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 480, 600]
+  - name: "pd_delta_wait_seconds"
+    documentation: "Time from last D prefix report until the delta is dispatched (seconds)"
+    buckets: [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 480, 600]
+  - name: "pd_prefix_load_seconds"
+    documentation: "D worker submission to completion of a parallel prefix load (seconds)"
+    buckets: [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 480, 600]
+  - name: "pd_delta_load_seconds"
+    documentation: "D worker submission to completion of a parallel delta load (seconds)"
+    buckets: [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 480, 600]
+  - name: "pd_full_load_seconds"
+    documentation: "D worker submission to completion of a parallel full load (seconds)"
+    buckets: [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 480, 600]
   - name: "pd_kv_load_seconds"
     documentation: "D scheduler dispatch to receipt of the last participating worker report for a successful external KV load (seconds)"
     buckets: [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 480, 600]

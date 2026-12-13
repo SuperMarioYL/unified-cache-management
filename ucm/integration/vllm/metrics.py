@@ -52,6 +52,12 @@ _WORKER_LOAD_SAVE_METRICS = frozenset(
         "load_duration",
         "pending_load_tasks",
         "pending_dump_tasks",
+        "pd_prefix_load_bytes_total",
+        "pd_delta_load_bytes_total",
+        "pd_full_load_bytes_total",
+        "pd_prefix_load_seconds",
+        "pd_delta_load_seconds",
+        "pd_full_load_seconds",
     }
 )
 

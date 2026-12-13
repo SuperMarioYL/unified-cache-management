@@ -293,7 +293,7 @@ def _run_wait_for_save(owner_rank, owner_size, *, wa_block_wise):
         _poll_completed_dump_tasks=lambda: None,
         _extract_fa_ptr=extract_fa,
         _extract_wa_ptr=extract_wa,
-        _get_dump_event_handle=lambda: 1,
+        _get_event_handle=lambda: 1,
         _submit_dump_task=submit,
     )
     connector._get_mla_dump_slice = types.MethodType(

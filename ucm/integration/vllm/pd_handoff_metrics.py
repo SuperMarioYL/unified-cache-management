@@ -12,6 +12,10 @@ PD_SCHEDULER_METRICS = frozenset(
     {
         PD_VISIBILITY_WAITING,
         PD_LOADING_REQUESTS,
+        "pd_parallel_ready_total",
+        "pd_parallel_waiting_requests",
+        "pd_parallel_visibility_seconds",
+        "pd_delta_wait_seconds",
         PD_WORKER_READY_SPREAD,
         "pd_kv_load_seconds",
         "pd_prefill_save_wait_seconds",

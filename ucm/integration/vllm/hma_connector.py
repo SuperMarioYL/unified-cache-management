@@ -749,6 +749,7 @@ class FAWARequestMeta:
     num_token_ids: int = 0
     vllm_block_ids: tuple[list[int], ...] = field(default_factory=tuple)
     token_processed: int = 0
+    pd_stage: str = ""
 
 
 @dataclass
@@ -764,6 +765,8 @@ class FAWARequestDispatchMeta:
     dump_hash_end: int = 0
     dump_vllm_block_ids: tuple[list[int], ...] = field(default_factory=tuple)
     load_async: bool = field(default=False, kw_only=True)
+    # Only "prefix" is non-terminal. It restores FA without a window.
+    pd_stage: str = field(default="", kw_only=True)
 
 
 @dataclass
@@ -773,6 +776,7 @@ class UCMFAWAConnectorMetadata(KVConnectorMetadata):
     request_meta: dict[str, FAWARequestDispatchMeta] = field(default_factory=dict)
     preempted_req_ids: set[str] = field(default_factory=set)
     pd_handoff_req_ids: set[str] = field(default_factory=set, kw_only=True)
+    pd_cancelled_loads: set[str] = field(default_factory=set, kw_only=True)
 
 
 @dataclass
@@ -797,6 +801,9 @@ class FAWAPendingLoad:
     successful_bytes: int = 0
     pd_handoff: bool = False
     event_handle: int = 0
+    pd_stage: str = ""
+    started_ns: int = 0
+    started_mono: float = 0.0
 
 
 @dataclass
@@ -876,6 +883,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         self.group_metas: dict[int, KVCacheGroupMeta] = {}
         self.file_size = {}
         self._pending_fawa_loads: dict[str, FAWAPendingLoad] = {}
+        self._pd_parked_prefixes: set[str] = set()
         self._failed_fawa_loads: set[str] = set()
         self._load_wait_executor: Optional[ThreadPoolExecutor] = None
         self._load_wait_workers = 2 * vllm_config.scheduler_config.max_num_seqs
@@ -2013,6 +2021,12 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             total_hit_block_num=total_hit_block_num,
             num_token_ids=request.num_tokens,
             token_processed=num_total_hit_tokens,
+            pd_stage=(
+                "producer"
+                if _pd_params.get("do_remote_decode")
+                and _pd_params.get("ucm_pd_parallel_load")
+                else ""
+            ),
         )
         logger.info_once(
             f"FAWA request_id: {request.request_id}, "
@@ -2054,6 +2068,30 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         async_meta.load_async = True
         self._pending_async_load_dispatches[request.request_id] = async_meta
         self._async_load_req_ids.add(request.request_id)
+
+    def pd_delta(
+        self, request_id: str, start: int, end: int
+    ) -> FAWARequestDispatchMeta:
+        """Slice the same block table without advancing the request's compute cursor."""
+        meta = self.requests_meta[request_id]
+        plan = self._generate_dispatch_meta(
+            meta, 0, tuple([] for _ in self.group_metas), delta=(start, end)
+        )
+        plan.load_async = True
+        return plan
+
+    def pd_delta_visible(self, request_id: str, start: int, end: int) -> bool:
+        """Only the final WA snapshot can resume the prompt at end."""
+        keys = self.requests_meta[request_id].ucm_block_ids
+        ranks = self._rank_consistency
+        # Probe one key while P is still writing. The two stores publish
+        # independently, so a visible final window still requires an FA check.
+        if (
+            self.window_group_ids
+            and ranks.lookup_on_reverse(self.wa_store, keys[end - 1 : end]) != 0
+        ):
+            return False
+        return ranks.lookup_on_prefix(self.fa_store, keys[start:end]) + 1 == end - start
 
     def _slice_group_block_ids(
         self,
@@ -2130,6 +2168,8 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         new_vllm_block_ids: tuple[list[int], ...],
         need_load: bool = True,
         computed_tokens: Optional[int] = None,
+        *,
+        delta: tuple[int, int] | None = None,
     ) -> FAWARequestDispatchMeta:
         """Build one request's worker-side load and dump plan.
 
@@ -2158,14 +2198,22 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         load_block_keys: list[bytes] = []
         load_start, load_end = 0, 0
         load_vllm_block_ids: list[list[int]] = []
+        stage = ""
         if need_load and req_meta.total_hit_block_num > req_meta.hbm_hit_block_num:
-            load_start = req_meta.hbm_hit_block_num
-            load_end = req_meta.total_hit_block_num
+            stage = "delta" if delta else req_meta.pd_stage
+            load_start, load_end = delta or (
+                req_meta.hbm_hit_block_num,
+                req_meta.total_hit_block_num,
+            )
             load_block_keys = req_meta.ucm_block_ids[load_start:load_end]
             window_boundary_token_idx = (
                 np.arange(load_start + 1, load_end + 1) * self.hash_block_size - 1
             )
             for group_id, group_block_ids in enumerate(all_group_block_ids):
+                if stage == "prefix" and group_id in self.window_group_ids:
+                    # The allocator may have retired the intermediate window.
+                    load_vllm_block_ids.append([])
+                    continue
                 load_vllm_block_ids.append(
                     self._slice_group_block_ids(
                         group_id,
@@ -2207,6 +2255,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
 
         return FAWARequestDispatchMeta(
             load_keys=load_block_keys,
+            pd_stage=stage,
             load_hash_start=load_start,
             load_hash_end=load_end,
             load_vllm_block_ids=tuple(load_vllm_block_ids),
@@ -2484,6 +2533,15 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         ):
             load_event_handle = self._get_event_handle()
 
+        # A cancelled request may be between phases, or some ranks may already
+        # have acknowledged the final receive. Never acknowledge a rank twice.
+        for rid in getattr(metadata, "pd_cancelled_loads", ()):
+            if rid in self._pd_parked_prefixes:
+                self._pd_parked_prefixes.remove(rid)
+                self._finished_async_load_req_ids.add(rid)
+            elif rid in self._pending_fawa_loads:
+                self._pending_fawa_loads[rid].pd_stage = "cancelled"
+
         sync_loads: list[FAWAPendingLoad] = []
         for request_id, request in metadata.request_meta.items():
             if not request.load_keys:
@@ -2499,7 +2557,13 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             pending = FAWAPendingLoad(
                 request_id=request_id,
                 pd_handoff=request_id in metadata.pd_handoff_req_ids,
+                pd_stage=getattr(request, "pd_stage", ""),
             )
+            if pending.pd_stage:
+                pending.started_ns = time.time_ns()
+                pending.started_mono = time.monotonic()
+                if pending.pd_stage == "delta":
+                    self._pd_parked_prefixes.remove(request_id)
             if not request.load_async:
                 sync_loads.append(pending)
             try:
@@ -2532,7 +2596,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 )
                 pending.tasks.append(fa_task)
 
-                if not self.window_group_ids:
+                if not self.window_group_ids or pending.pd_stage == "prefix":
                     if request.load_async:
                         self._pending_fawa_loads[request_id] = pending
                     continue
@@ -2563,7 +2627,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     self._record_fawa_load_error(
                         pending, "connector_load_submit_errors_total"
                     )
-                    if pending.tasks:
+                    if pending.tasks or pending.pd_stage == "prefix":
                         self._pending_fawa_loads[request_id] = pending
                     else:
                         self._finished_async_load_req_ids.add(request_id)
@@ -2596,10 +2660,36 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         for load in sync_loads:
             succeeded = self._wait_all_load_task(load.tasks)
             if succeeded and not load.failed:
+                if load.pd_stage:
+                    load.successful_bytes = sum(
+                        task.key_count * self.file_size[task.label]
+                        for task in load.tasks
+                    )
+                    self._record_pd_stage(load)
                 _report_pd_load_result(self, metadata, load.request_id)
 
         if load_event_handle:
             self.device.destroy_event_handle(load_event_handle)
+
+    def _record_pd_stage(self, load: FAWAPendingLoad) -> None:
+        end_ns = time.time_ns()
+        logger.info(
+            "ucm_pd_load request_id=%s stage=%s rank=%d start_ns=%d end_ns=%d bytes=%d",
+            load.request_id,
+            load.pd_stage,
+            get_world_group().rank,
+            load.started_ns,
+            end_ns,
+            load.successful_bytes,
+        )
+        if load.pd_stage != "producer":
+            stage = load.pd_stage
+            ucmmetrics.update_stats(
+                {
+                    f"pd_{stage}_load_bytes_total": load.successful_bytes,
+                    f"pd_{stage}_load_seconds": time.monotonic() - load.started_mono,
+                }
+            )
 
     def _poll_pending_fawa_loads(self) -> set[str]:
         finished = set(self._finished_async_load_req_ids)
@@ -2635,12 +2725,21 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 if pending.event_handle:
                     self.device.destroy_event_handle(pending.event_handle)
                     pending.event_handle = 0
-                finished.add(request_id)
+                if pending.pd_stage == "prefix":
+                    self._pd_parked_prefixes.add(request_id)
+                    self._connector_worker_meta.pd_prefix_done.setdefault(
+                        request_id, set()
+                    ).add(get_world_group().rank)
+                else:
+                    finished.add(request_id)
                 if pending.failed:
-                    self._failed_fawa_loads.add(request_id)
+                    if pending.pd_stage != "prefix":
+                        self._failed_fawa_loads.add(request_id)
                     self._connector_worker_meta.mark_failed(request_id)
                 else:
-                    if pending.pd_handoff:
+                    if pending.pd_stage and pending.pd_stage != "cancelled":
+                        self._record_pd_stage(pending)
+                    if pending.pd_handoff and pending.pd_stage != "prefix":
                         self._connector_worker_meta.mark_pd_ready(
                             request_id, get_world_group().rank, time.time_ns()
                         )
@@ -2934,6 +3033,8 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         self._drain_best_effort_dump_tasks(finished_req_ids)
         self._rank_consistency.finish_dump(finished_req_ids)
         finished_sending = set(finished_req_ids)
+        metadata = getattr(self, "_connector_metadata", None)
+        finished_sending.difference_update(getattr(metadata, "pd_cancelled_loads", ()))
         finished_sending.difference_update(pending_async_loads)
         finished_sending.difference_update(finished_recving)
         return finished_sending or None, finished_recving or None

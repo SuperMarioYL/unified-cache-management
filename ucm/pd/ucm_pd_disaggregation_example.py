@@ -350,12 +350,73 @@ def compare_handoff(argv: list[str]) -> None:
         )
 
 
+def parallel_overlap(argv: list[str]) -> None:
+    """Measure concurrent P/D worker loads from clock-synchronized engine logs."""
+    parser = argparse.ArgumentParser(description=parallel_overlap.__doc__)
+    parser.add_argument("--ucm-p", type=Path, nargs="+", required=True)
+    parser.add_argument("--ucm-d", type=Path, nargs="+", required=True)
+    parser.add_argument("--p-workers", type=int, required=True)
+    parser.add_argument("--d-workers", type=int, required=True)
+    parser.add_argument("--exact-ids", action="store_true")
+    args = parser.parse_args(argv)
+    if min(args.p_workers, args.d_workers) < 1:
+        parser.error("worker counts must be positive")
+    pattern = re.compile(
+        r"ucm_pd_load request_id=(\S+) stage=(producer|prefix|full) "
+        r"rank=(\d+) start_ns=(\d+) end_ns=(\d+)"
+    )
+    loads = defaultdict(list)
+    for paths, role in ((args.ucm_p, "p"), (args.ucm_d, "d")):
+        for path in paths:
+            with path.open() as log:
+                for line in log:
+                    match = pattern.search(line)
+                    if not match:
+                        continue
+                    rid, stage, rank, start, end = match.groups()
+                    if (role == "p") != (stage == "producer"):
+                        continue
+                    key = rid if args.exact_ids else re.sub(r"-[0-9a-f]{8}$", "", rid)
+                    loads[key].append((role, rid, stage, rank, int(start), int(end)))
+    if not loads:
+        parser.error("no parallel load events found")
+    writer = csv.writer(sys.stdout)
+    writer.writerow(["request_id", "d_stage", "overlap_ms", "status"])
+    for rid, rows in sorted(loads.items()):
+        events = []
+        for role, count in (("p", args.p_workers), ("d", args.d_workers)):
+            group = [row for row in rows if row[0] == role]
+            if (
+                len(group) != count
+                or len({row[3] for row in group}) != count
+                or len({row[1:3] for row in group}) != 1
+                or any(row[4] > row[5] for row in group)
+            ):
+                writer.writerow([rid, "", "", "incomplete_or_ambiguous"])
+                break
+            for _, _, stage, _, start, end in group:
+                events.extend([(start, role, 1), (end, role, -1)])
+        else:
+            # Count each nanosecond once even if several ranks are loading.
+            active = {"p": 0, "d": 0}
+            overlap = previous = 0
+            for stamp, role, change in sorted(events):
+                if active["p"] and active["d"]:
+                    overlap += stamp - previous
+                active[role] += change
+                previous = stamp
+            writer.writerow([rid, stage, f"{overlap / 1e6:.3f}", "observed"])
+
+
 # Dispatch before importing the HTTP stack so offline analysis needs only Python.
+if __name__ == "__main__" and sys.argv[1:2] == ["parallel-overlap"]:
+    raise SystemExit(parallel_overlap(sys.argv[2:]))
+
 if __name__ == "__main__" and sys.argv[1:2] == ["compare-handoff"]:
     raise SystemExit(compare_handoff(sys.argv[2:]))
 
 
-def ucm_config_path(config_path: str) -> str:
+def read_ucm_config(config_path: str) -> dict:
     """Validate the Decode engine's UCM YAML supplied by an existing launcher."""
     try:
         import yaml
@@ -374,7 +435,7 @@ def ucm_config_path(config_path: str) -> str:
         raise argparse.ArgumentTypeError(
             f"{config_path}: use_request_async_load must be a YAML boolean"
         )
-    return config_path
+    return config
 
 
 def parse_pd_options(parser: argparse.ArgumentParser) -> argparse.Namespace:
@@ -391,19 +452,36 @@ def parse_pd_options(parser: argparse.ArgumentParser) -> argparse.Namespace:
         help="Use UCM shared-store handoff. By default, forward Mooncake's prefill metadata.",
     )
     group.add_argument(
+        "--ucm-pd-parallel-load",
+        action="store_true",
+        help="Start D with P for single-sequence V4.1 FAWA requests. Requires async D loads.",
+    )
+    group.add_argument(
         "--proxy-log",
         metavar="PATH",
         help="Also write proxy logs to a file that reopens after rotation.",
     )
     group.add_argument(
         "--ucm-config",
-        type=ucm_config_path,
         metavar="PATH",
         help="Use UCM shared-store handoff with the Decode engine's UCM YAML.",
     )
     args = parser.parse_args()
     if args.ucm_config is not None:
+        try:
+            config = read_ucm_config(args.ucm_config)
+        except argparse.ArgumentTypeError as exc:
+            parser.error(str(exc))
+        if args.ucm_pd_parallel_load and (
+            config.get("use_request_async_load") is not True
+            or config.get("wa_dump_block_wise", True) is not True
+        ):
+            parser.error(
+                "parallel D requires use_request_async_load and wa_dump_block_wise"
+            )
         args.ucm_pd = True
+    if args.ucm_pd_parallel_load and not args.ucm_pd:
+        parser.error("--ucm-pd-parallel-load requires --ucm-pd or --ucm-config")
     return args
 
 
@@ -424,6 +502,7 @@ class RequestTiming:
 
     def __init__(self, api, body, received_at):
         self.single = single_sequence(api, body)
+        self.parallel = False
         self.stream = bool(body.get("stream"))
         self.echo = bool(body.get("echo"))
         self.received = received_at
@@ -451,7 +530,10 @@ class RequestTiming:
             and event.is_sse
             and has_generated_output(message, self.echo)
         ):
-            self.first_token = event.received_at
+            # D can finish before P. TTFT measures output released to the client.
+            self.first_token = (
+                time.perf_counter() if self.parallel else event.received_at
+            )
 
     def observation(self, status: str) -> tuple[str, dict[str, float]]:
         """Return a bounded outcome and the available successful stage durations in seconds."""
@@ -469,11 +551,20 @@ class RequestTiming:
         if not self.single:
             return outcome, {}
         durations = {"prefill_http": self.prefill_http}
-        if self.first_p is not None and self.first_d_send is not None:
+        if (
+            not self.parallel
+            and self.first_p is not None
+            and self.first_d_send is not None
+        ):
             durations["p_response_to_d_send"] = self.first_d_send - self.first_p
         if self.first_token is not None and self.first_d_send is not None:
             durations["ttft"] = self.first_token - self.received
-            durations["d_send_to_first_token"] = self.first_token - self.first_d_send
+            if self.parallel:
+                durations["p_response_to_first_token"] = self.first_token - self.first_p
+            else:
+                durations["d_send_to_first_token"] = (
+                    self.first_token - self.first_d_send
+                )
         return outcome, durations
 
 
@@ -491,6 +582,7 @@ def build_decode_request(
     if relay_timestamp and type(prefill_done) is int and prefill_done > 0:
         params["pd_prefill_done_unix_ns"] = prefill_done
     if ucm_pd:
+        params.pop("ucm_pd_parallel_load", None)
         params["do_remote_prefill"] = True
     if params or req_data.get("kv_transfer_params") is not None:
         payload["kv_transfer_params"] = params
@@ -506,21 +598,21 @@ async def prefill_for_decode(
     request_id: str,
     args: argparse.Namespace,
     timing: RequestTiming,
-) -> tuple[dict, int | None]:
-    """Return the new D payload and P cached-token count for this attempt."""
-    if args.ucm_pd:
-        req_data["request_id"] = request_id
+) -> dict:
+    """Run P once in parallel mode, or use the serial backend's retry policy."""
     # Batched responses expose only one child's transfer parameters. Only a
     # single-sequence UCM handoff can attribute P's timestamp to this D request.
-    relay_timestamp = args.ucm_pd and single_sequence(api, req_data)
+    relay_timestamp = args.ucm_pd and timing.single and not timing.parallel
     sent_at = time.perf_counter()
     prefill_request = build_prefill_request(req_data, relay_timestamp=relay_timestamp)
+    if timing.parallel:
+        prefill_request["kv_transfer_params"]["ucm_pd_parallel_load"] = True
     response = await send_request_to_service(
         client,
         api,
         prefill_request,
         request_id,
-        max_retries=args.max_retries,
+        max_retries=1 if timing.parallel else args.max_retries,
         base_delay=args.retry_delay,
         timing=timing,
     )
@@ -529,10 +621,9 @@ async def prefill_for_decode(
     if timing.first_p is None:
         timing.first_p = received_at
     reply = response.json()
-    decode_request = build_decode_request(
-        req_data, reply, ucm_pd=args.ucm_pd, relay_timestamp=relay_timestamp
-    )
-    return decode_request, extract_cached_tokens(reply)
+    if timing.parallel and reply.get("error"):
+        raise httpx.RemoteProtocolError(f"Prefill failed: {reply['error']}")
+    return reply
 
 
 _SSE_EVENT_END = re.compile(rb"\r?\n\r?\n")
@@ -729,6 +820,7 @@ class ProxyMetrics:
             "ttft": "Proxy request arrival to first generated streaming output.",
             "prefill_http": "Time spent in P HTTP calls for the logical request.",
             "p_response_to_d_send": "First P response to first D HTTP send.",
+            "p_response_to_first_token": "Parallel P response to first generated output released by the proxy.",
             "d_send_to_first_token": "First D HTTP send to first generated streaming output.",
         }
         self.durations = {
@@ -1085,7 +1177,7 @@ class SharedProxyScheduler:
         outcome, durations = observation
         if request_id and durations:
             fields = [f"request_id={request_id}", "kv_status=observed"]
-            for stage in ("prefill_http", "p_response_to_d_send", "d_send_to_first_token", "ttft"):
+            for stage in ("prefill_http", "p_response_to_d_send", "d_send_to_first_token", "p_response_to_first_token", "ttft"):
                 seconds = durations.get(stage)
                 if seconds is not None:
                     fields.append(f"{stage}_ms={seconds * 1000.0:.3f}")
@@ -1451,9 +1543,13 @@ def with_cancellation(handler_func):
         request = kwargs["request"]
         handler_task = asyncio.create_task(handler_func(*args, **kwargs))
         cancellation_task = asyncio.create_task(listen_for_disconnect(request))
-        done, pending = await asyncio.wait([handler_task, cancellation_task], return_when=asyncio.FIRST_COMPLETED)
-        for task in pending:
-            task.cancel()
+        tasks = (handler_task, cancellation_task)
+        try:
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
         if handler_task in done:
             return handler_task.result()
         return None
@@ -1636,10 +1732,19 @@ async def assign_instances(
     prefiller_key = prefiller["key"]
 
     try:
-        decode_request, prefiller_cached_tokens = await prefill_for_decode(
-            await runtime.get_client(ServerRole.PREFILL, prefiller_key),
-            api, req_data, request_id, args, timing,
+        if args.ucm_pd:
+            req_data["request_id"] = request_id
+        reply = {}
+        if not timing.parallel:
+            reply = await prefill_for_decode(
+                await runtime.get_client(ServerRole.PREFILL, prefiller_key),
+                api, req_data, request_id, args, timing,
+            )
+        decode_request = build_decode_request(
+            req_data, reply, ucm_pd=args.ucm_pd, relay_timestamp=args.ucm_pd and timing.single,
         )
+        if timing.parallel:
+            decode_request["kv_transfer_params"].update(ucm_pd_parallel_load=True, do_remote_decode=False)
     except (Exception, asyncio.CancelledError) as exc:
         await _abort_prefill_selection(runtime, prefiller_key, prefiller_score, is_initial_request=is_initial_request, timing=timing, error=exc)
         raise
@@ -1665,7 +1770,7 @@ async def assign_instances(
         decoder_score=decoder_score,
         decoder_host=decoder["host"],
         decoder_port=decoder["port"],
-        prefiller_cached_tokens=prefiller_cached_tokens,
+        prefiller_cached_tokens=None if timing.parallel else extract_cached_tokens(reply),
         timing=timing,
         decode_request=decode_request,
     )
@@ -1688,6 +1793,49 @@ async def reassign_instances(
     return await assign_instances(api, req_data, request_length, is_initial_request=False, timing=previous_instance.timing)
 
 
+async def _parallel_first_response(chunks):
+    """Ignore SSE heartbeats and role announcements until D produces output."""
+    buffered = bytearray()
+    consumed = 0
+    async for chunk, received_at, is_sse in chunks:
+        buffered.extend(chunk)
+        if not is_sse:
+            continue
+        while end := _SSE_EVENT_END.search(buffered, consumed):
+            event = DecodeEvent.parse(bytes(buffered[consumed:end.end()]), received_at, True)
+            consumed = end.end()
+            if event.message and event.message.get("error"):
+                raise httpx.RemoteProtocolError(f"Decode failed: {event.message['error']}")
+            if event.done or event.message and (
+                has_generated_output(event.message, False)
+                or any(c.get("finish_reason") is not None for c in event.message.get("choices") or ())
+            ):
+                return bytes(buffered), received_at, True
+    if not buffered or is_sse:
+        raise httpx.RemoteProtocolError("Decode returned no complete response")
+    message = json.loads(buffered)
+    if message.get("error"):
+        raise httpx.RemoteProtocolError(f"Decode failed: {message['error']}")
+    return bytes(buffered), received_at, False
+
+
+async def _open_parallel(runtime, api, req_data, info, args, chunks):
+    """Hold D's first response until P succeeds. Close both siblings on failure."""
+    client = await runtime.get_client(ServerRole.PREFILL, info.prefiller_key)
+    p = asyncio.create_task(prefill_for_decode(client, api, req_data, info.request_id, args, info.timing))
+    d = asyncio.create_task(_parallel_first_response(chunks))
+    try:
+        reply, first = await asyncio.gather(p, d)
+        info.prefiller_cached_tokens = extract_cached_tokens(reply)
+        return chunks, first
+    except BaseException:
+        p.cancel()
+        d.cancel()
+        await asyncio.gather(p, d, return_exceptions=True)
+        await chunks.aclose()
+        raise
+
+
 async def handle_completions_impl(api: str, request: Request):
     received_at = time.perf_counter()
     runtime = get_runtime()
@@ -1702,6 +1850,7 @@ async def handle_completions_impl(api: str, request: Request):
         req_body = await request.body()
         request_length = len(req_body)
         timing = RequestTiming(api, req_data, received_at)
+        timing.parallel = args.ucm_pd_parallel_load and timing.single
         instance_info = await assign_instances(api, req_data, request_length, is_initial_request=True, timing=timing)
         stream_flag = bool(req_data.get("stream", False))
         chat_flag = "messages" in req_data
@@ -1719,9 +1868,11 @@ async def handle_completions_impl(api: str, request: Request):
             client = await runtime.get_client(ServerRole.DECODE, info.decoder_key)
             chunks = stream_service_response(
                 client, api, info.decode_request, request_id=info.request_id,
-                max_retries=args.max_retries, base_delay=args.retry_delay,
+                max_retries=1 if info.timing.parallel else args.max_retries, base_delay=args.retry_delay,
                 timing=info.timing,
             )
+            if info.timing.parallel:
+                return await _open_parallel(runtime, api, req_data, info, args, chunks)
             # Read the first bytes before committing the HTTP status to the client.
             return chunks, await anext(chunks, None)
 
@@ -1744,7 +1895,7 @@ async def handle_completions_impl(api: str, request: Request):
                 status_code=502,
                 content={
                     "error": {
-                        "message": f"Decode backend request to {api} failed: {exc}",
+                        "message": f"Backend request to {api} failed: {exc}",
                         "type": "upstream_error",
                         "code": "decode_backend_unavailable",
                     }
@@ -1790,6 +1941,9 @@ async def handle_completions_impl(api: str, request: Request):
                                 usage = message.get("usage") or {}
                                 completion_tokens += 1 if stream_flag else usage.get("completion_tokens", 0)
                                 if choice.get("stop_reason") == "recomputed":
+                                    if timing.parallel:
+                                        yield event.raw
+                                        return
                                     break
                                 if retry_count and not stream_flag:
                                     if chat_flag:

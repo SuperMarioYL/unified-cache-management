@@ -61,6 +61,7 @@ from ucm.integration.vllm.metrics import (
 )
 from ucm.integration.vllm.partial_tail import PartialTailBuffer
 from ucm.integration.vllm.pd_handoff_metrics import PDHandoffMetrics
+from ucm.integration.vllm.pd_parallel_load import ParallelLoads
 from ucm.integration.vllm.rank_consistency import RankConsistencyManager
 from ucm.integration.vllm.request_hasher import RequestHasher
 from ucm.logger import init_logger
@@ -1664,6 +1665,7 @@ class UCMWorkerMetadata(KVConnectorWorkerMetadata):
     missing_blocks: set[bytes] = field(default_factory=set)
     dump_succeeded_blocks: set[bytes] = field(default_factory=set)
     pd_ready_by_request: dict[str, dict[int, int]] = field(default_factory=dict)
+    pd_prefix_done: dict[str, set[int]] = field(default_factory=dict)
     # Worker-local blocking seconds in this engine step, reduced by max over ranks.
     pd_prefill_save_wait_seconds: dict[str, float] = field(default_factory=dict)
     pd_finished_prefill_requests: set[str] = field(default_factory=set)
@@ -1685,6 +1687,8 @@ class UCMWorkerMetadata(KVConnectorWorkerMetadata):
 
         for req_id, ready_by_rank in other.pd_ready_by_request.items():
             self.pd_ready_by_request.setdefault(req_id, {}).update(ready_by_rank)
+        for req_id, ranks in other.pd_prefix_done.items():
+            self.pd_prefix_done.setdefault(req_id, set()).update(ranks)
         # Ranks wait in parallel; the slowest rank may change between chunks.
         for req_id, elapsed in other.pd_prefill_save_wait_seconds.items():
             self.pd_prefill_save_wait_seconds[req_id] = max(
@@ -3039,6 +3043,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
             not self._rank_consistency.enabled
             and not self._connector_worker_meta.load_failed_reqs
             and not self._connector_worker_meta.pd_ready_by_request
+            and not self._connector_worker_meta.pd_prefix_done
             and not self._connector_worker_meta.pd_prefill_save_wait_seconds
             and not self._connector_worker_meta.pd_finished_prefill_requests
         ):
@@ -4007,6 +4012,7 @@ class UCMLiteConnector(KVConnectorBase_V1):
 class UCMConnector(KVConnectorBase_V1, SupportsHMA):
     _metrics_dispatcher = None
     _pd_handoff: PDHandoffMetrics | None = None
+    _pd_parallel: ParallelLoads | None = None
     _classified_prefix_requests: set[str] | None = None
 
     @classmethod
@@ -4224,6 +4230,31 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         else:
             self.connector = UCMDirectConnector(vllm_config, role, kv_cache_config)
 
+    def _parallel_loads(self) -> ParallelLoads:
+        """Adapt the engine only on its first explicitly parallel request."""
+        if self._pd_parallel is not None:
+            return self._pd_parallel
+        from vllm.v1.core.sched import scheduler
+
+        from ucm.integration.vllm.hma_connector import UCMFAWAConnector
+        from ucm.integration.vllm.patch.pd_parallel_load import bind_parallel_loads
+
+        parallel = self._vllm_config.parallel_config
+        kv = self.connector
+        pd = ParallelLoads(kv, parallel.tensor_parallel_size, self.pd_wait_timeout_s)
+        pd.supported = (
+            bind_parallel_loads(getattr(self, "_kv_cache_manager", None), pd, scheduler)
+            and KVConnectorTransferResults is not None
+            and type(kv) is UCMFAWAConnector
+            and kv.is_v41_layout
+            and kv.wa_dump_block_wise
+            and not kv.prefix_replay_tokens
+            and parallel.pipeline_parallel_size == 1
+            and self._vllm_config.kv_transfer_config.kv_load_failure_policy == "fail"
+        )
+        self._pd_parallel = pd
+        return pd
+
     @property
     def requires_kv_delivery(self) -> bool:
         """UCM is a best-effort cache, not a P/D disaggregation producer.
@@ -4352,6 +4383,42 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         """
         params = getattr(request, "kv_transfer_params", None) or {}
         handoff = self._pd_handoff
+        if params.get("ucm_pd_parallel_load") is True:
+            # vLLM 0.32 and newer engines use different names for this gate.
+            # They discard external hits *after* lookup for prompt scoring.
+            # Do not leave a load plan that could race the local forward.
+            if getattr(request, "skip_reading_external_kv", False) or getattr(
+                request, "skip_reading_prefix_cache", False
+            ):
+                return 0, False
+            pd = self._parallel_loads()
+            if not pd.supported:
+                logger.error(
+                    "Parallel P/D requires vLLM failed_recving, V4.1 FAWA, "
+                    "wa_dump_block_wise, no bounded replay, PP1 and load policy fail"
+                )
+                pd.fail(request.request_id, "failed")
+                return None, False
+            if params.get("do_remote_prefill"):
+                parallel = self._vllm_config.parallel_config
+                if (
+                    not self.connector.use_request_async_load
+                    or getattr(parallel, "prefill_context_parallel_size", 1) != 1
+                ):
+                    logger.error("Parallel D requires use_request_async_load and PCP1")
+                    pd.fail(request.request_id, "failed")
+                    return None, False
+                if request.num_tokens == request.num_prompt_tokens:
+                    external, async_load = pd.match(request, num_computed_tokens)
+                    if external is not None:
+                        self._record_prefix_cache_token_metrics(
+                            request, num_computed_tokens, external
+                        )
+                    return external, async_load
+                # A preempted generation now has output tokens unknown to P.
+                return self.connector.get_num_new_matched_tokens(
+                    request, num_computed_tokens
+                )
         if params.get("do_remote_prefill") and handoff is not None:
             handoff.start_lookup(request.request_id, params)
         external_hit_tokens, need_load = self.connector.get_num_new_matched_tokens(
@@ -4360,9 +4427,13 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
 
         if params.get("do_remote_prefill"):
             matched_tokens = num_computed_tokens + (external_hit_tokens or 0)
-            remaining_tokens = request.num_prompt_tokens - matched_tokens
-
-            if remaining_tokens >= self.get_block_size():
+            if getattr(self.connector, "is_v41_layout", False) is True:
+                target = self.connector.max_reusable_prefix_tokens(
+                    request.num_prompt_tokens
+                )
+            else:
+                target = request.num_prompt_tokens - self.get_block_size() + 1
+            if matched_tokens < target:
                 # 超时兜底：prefill 未写入 / 命中不足 / 请求被取消时，不能让
                 # 请求永久停留在 deferred_waiting，超时后交给 decode 本地计算。
                 now = time.monotonic()
@@ -4374,7 +4445,7 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
                         "req=%s remaining=%d hit=%s",
                         waited,
                         request.request_id,
-                        remaining_tokens,
+                        request.num_prompt_tokens - matched_tokens,
                         external_hit_tokens,
                     )
                     self._end_pd_visibility_wait(request.request_id, "timeout", now)
@@ -4467,8 +4538,25 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         """
         Update KVConnector state after block allocation.
         """
-        self.connector.update_state_after_alloc(request, blocks, num_external_tokens)
         params = getattr(request, "kv_transfer_params", None)
+        if (
+            params
+            and params.get("ucm_pd_parallel_load")
+            and params.get("do_remote_prefill")
+        ):
+            pd = self._pd_parallel
+            if pd is not None and pd.reservation(request.request_id) is not None:
+                if not num_external_tokens:
+                    # The scheduler retained a local hit instead of adopting
+                    # our candidate. Drop both the reservation and its plan.
+                    pd.finish(request.request_id)
+                    self.connector.requests_meta.pop(request.request_id, None)
+                    return
+                pd.allocate(request.request_id, blocks)
+                return
+            self.connector.update_state_after_alloc(request, blocks, num_external_tokens)
+            return
+        self.connector.update_state_after_alloc(request, blocks, num_external_tokens)
         if params and params.get("do_remote_prefill"):
             # A resumed request can go straight to allocation without another lookup.
             self._end_pd_visibility_wait(
@@ -4508,6 +4596,8 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             scheduler_output (SchedulerOutput): the scheduler output object.
         """
         metadata = self.connector.build_connector_meta(scheduler_output)
+        if self._pd_parallel is not None:
+            self._pd_parallel.dispatch(metadata, scheduler_output)
         if self._classified_prefix_requests is not None:
             self._classified_prefix_requests.difference_update(
                 scheduler_output.finished_req_ids
@@ -4650,7 +4740,10 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         """Timestamp the P handoff before delegating block release to the connector."""
         params = getattr(request, "kv_transfer_params", None) or {}
         prefill_done_ns = _record_pd_prefill_done(request, params)
-        handoff = self._pd_handoff
+        parallel = params.get("ucm_pd_parallel_load") is True
+        if parallel and self._pd_parallel is not None:
+            self._pd_parallel.finish(request.request_id)
+        handoff = None if parallel else self._pd_handoff
         status = getattr(request, "status", None)
         cancelled = status is not None and status == getattr(
             RequestStatus, "FINISHED_ABORTED", None
@@ -4731,6 +4824,10 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
     def update_connector_output(self, connector_output: KVConnectorOutput):
         handoff = self._pd_handoff
         meta = getattr(connector_output, "kv_connector_worker_meta", None)
+        if self._pd_parallel is not None:
+            self._pd_parallel.report(
+                connector_output, meta if isinstance(meta, UCMWorkerMetadata) else None
+            )
         if handoff is not None and isinstance(meta, UCMWorkerMetadata):
             for request_id in meta.load_failed_reqs:
                 self._end_pd_visibility_wait(request_id, "other")

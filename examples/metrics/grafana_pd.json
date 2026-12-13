@@ -3,7 +3,7 @@
   "title": "P/D 推理性能 · UCM 与 Mooncake TE",
   "description": "选择一个部署 job，分别选择 P、D 引擎实例。Proxy 和 Mooncake TE 由各自的原生指标发现，可多选。Proxy 按 backend 分组，TE 按所选 worker 汇总。",
   "schemaVersion": 39,
-  "version": 9,
+  "version": 10,
   "tags": [
     "ucm",
     "pd",
@@ -3636,6 +3636,12 @@
               "legendFormat": "UCM",
               "range": true,
               "refId": "A"
+            },
+            {
+              "expr": "sum(ucm:pd_parallel_waiting_requests{job=\"$job\",instance=~\"$d_instance\",worker_rank=\"scheduler\"})",
+              "legendFormat": "UCM · 并行",
+              "range": true,
+              "refId": "B"
             }
           ],
           "links": [
@@ -4031,6 +4037,176 @@
             {
               "title": "指标说明 · Worker 异步加载与落盘积压",
               "url": "d/${__dashboard.uid}/pd?viewPanel=141&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${p_instance:queryparam}&${d_instance:queryparam}&${proxy_instance:queryparam}&${te_instance:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        },
+        {
+          "id": 70,
+          "type": "timeseries",
+          "title": "UCM 并行交接 · D 加载量 (MiB/s)",
+          "description": "按 worker 汇总成功完成的 KV 载荷，包含副本。部分命中分为前缀和增量两段。冷请求等待后的一次加载与直接全命中均计入一次加载。",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 59,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "min": 0,
+              "noValue": "—",
+              "custom": {
+                "lineWidth": 2,
+                "fillOpacity": 7,
+                "spanNulls": false,
+                "showPoints": "always",
+                "pointSize": 4
+              },
+              "links": [
+                {
+                  "title": "指标说明 · UCM 并行交接 · D 加载量 (MiB/s)",
+                  "url": "d/${__dashboard.uid}/pd?viewPanel=170&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${p_instance:queryparam}&${d_instance:queryparam}&${proxy_instance:queryparam}&${te_instance:queryparam}",
+                  "targetBlank": false
+                }
+              ]
+            },
+            "overrides": []
+          },
+          "options": {
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            },
+            "legend": {
+              "placement": "bottom",
+              "showLegend": true,
+              "displayMode": "list"
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "sum(rate(ucm:pd_prefix_load_bytes_total{job=\"$job\",instance=~\"$d_instance\"}[$__rate_interval])) / 1048576",
+              "legendFormat": "提前加载 FA",
+              "range": true
+            },
+            {
+              "refId": "B",
+              "expr": "sum(rate(ucm:pd_delta_load_bytes_total{job=\"$job\",instance=~\"$d_instance\"}[$__rate_interval])) / 1048576",
+              "legendFormat": "增量 FA 与最终 WA",
+              "range": true
+            },
+            {
+              "refId": "C",
+              "expr": "sum(rate(ucm:pd_full_load_bytes_total{job=\"$job\",instance=~\"$d_instance\"}[$__rate_interval])) / 1048576",
+              "legendFormat": "一次加载",
+              "range": true
+            }
+          ],
+          "links": [
+            {
+              "title": "指标说明 · UCM 并行交接 · D 加载量 (MiB/s)",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=170&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${p_instance:queryparam}&${d_instance:queryparam}&${proxy_instance:queryparam}&${te_instance:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        },
+        {
+          "id": 71,
+          "type": "timeseries",
+          "title": "UCM 并行交接 · 加载与剩余等待 (P95)",
+          "description": "加载按每个 D worker 的成功阶段统计。等待完整 KV 从首次命中不足计到目标可用，包含提前加载，前缀就绪后等增量仅统计剩余等待。Proxy 从 P 响应计到放行首个有效流式输出，各区间存在重叠，不能相加。",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "x": 12,
+            "y": 59,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s",
+              "min": 0,
+              "noValue": "—",
+              "custom": {
+                "lineWidth": 2,
+                "fillOpacity": 7,
+                "spanNulls": false,
+                "showPoints": "always",
+                "pointSize": 4
+              },
+              "links": [
+                {
+                  "title": "指标说明 · UCM 并行交接 · 加载与剩余等待 (P95)",
+                  "url": "d/${__dashboard.uid}/pd?viewPanel=171&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${p_instance:queryparam}&${d_instance:queryparam}&${proxy_instance:queryparam}&${te_instance:queryparam}",
+                  "targetBlank": false
+                }
+              ]
+            },
+            "overrides": []
+          },
+          "options": {
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            },
+            "legend": {
+              "placement": "bottom",
+              "showLegend": true,
+              "displayMode": "list"
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "histogram_quantile(0.95, sum by (le) (rate(ucm:pd_prefix_load_seconds_bucket{job=\"$job\",instance=~\"$d_instance\"}[$__rate_interval]))) and on () (sum(rate(ucm:pd_prefix_load_seconds_count{job=\"$job\",instance=~\"$d_instance\"}[$__rate_interval])) > 0)",
+              "legendFormat": "提前加载 FA",
+              "range": true
+            },
+            {
+              "refId": "B",
+              "expr": "histogram_quantile(0.95, sum by (le) (rate(ucm:pd_delta_load_seconds_bucket{job=\"$job\",instance=~\"$d_instance\"}[$__rate_interval]))) and on () (sum(rate(ucm:pd_delta_load_seconds_count{job=\"$job\",instance=~\"$d_instance\"}[$__rate_interval])) > 0)",
+              "legendFormat": "增量 FA 与最终 WA",
+              "range": true
+            },
+            {
+              "refId": "C",
+              "expr": "histogram_quantile(0.95, sum by (le) (rate(ucm:pd_full_load_seconds_bucket{job=\"$job\",instance=~\"$d_instance\"}[$__rate_interval]))) and on () (sum(rate(ucm:pd_full_load_seconds_count{job=\"$job\",instance=~\"$d_instance\"}[$__rate_interval])) > 0)",
+              "legendFormat": "一次加载",
+              "range": true
+            },
+            {
+              "refId": "D",
+              "expr": "histogram_quantile(0.95, sum by (le) (rate(ucm:pd_delta_wait_seconds_bucket{job=\"$job\",instance=~\"$d_instance\",worker_rank=\"scheduler\"}[$__rate_interval]))) and on () (sum(rate(ucm:pd_delta_wait_seconds_count{job=\"$job\",instance=~\"$d_instance\",worker_rank=\"scheduler\"}[$__rate_interval])) > 0)",
+              "legendFormat": "前缀就绪后等增量",
+              "range": true
+            },
+            {
+              "refId": "E",
+              "expr": "histogram_quantile(0.95, sum by (le) (rate(ucm:pd_parallel_visibility_seconds_bucket{job=\"$job\",instance=~\"$d_instance\",worker_rank=\"scheduler\"}[$__rate_interval]))) and on () (sum(rate(ucm:pd_parallel_visibility_seconds_count{job=\"$job\",instance=~\"$d_instance\",worker_rank=\"scheduler\"}[$__rate_interval])) > 0)",
+              "legendFormat": "等待完整 KV",
+              "range": true
+            },
+            {
+              "refId": "F",
+              "expr": "histogram_quantile(0.95, sum by (backend, le) (rate(pd_proxy_p_response_to_first_token_seconds_bucket{job=\"$job\",instance=~\"$proxy_instance\",backend=~\"ucm|mooncake\",outcome=\"success\"}[$__rate_interval]))) and on (backend) (sum by (backend)(rate(pd_proxy_p_response_to_first_token_seconds_count{job=\"$job\",instance=~\"$proxy_instance\",backend=~\"ucm|mooncake\",outcome=\"success\"}[$__rate_interval])) > 0)",
+              "legendFormat": "{{backend}} · P 返回至首 token",
+              "range": true
+            }
+          ],
+          "links": [
+            {
+              "title": "指标说明 · UCM 并行交接 · 加载与剩余等待 (P95)",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=171&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${p_instance:queryparam}&${d_instance:queryparam}&${proxy_instance:queryparam}&${te_instance:queryparam}",
               "targetBlank": false
             }
           ]
@@ -5696,7 +5872,7 @@
           },
           "options": {
             "mode": "markdown",
-            "content": "**原面板**　D requests waiting for shared KV\n\n**采集端**　D 端　`/metrics`\n\n### 统计口径\n\nD scheduler 在共享 KV 不足、实际推迟请求时将它计入等待人数，离开等待后移除。曲线汇总各 scheduler 在采样时刻的当前值。短于抓取间隔的等待可能看不到。\n\n### 指标与 Prometheus 序列\n\n`ucm:pd_visibility_waiting_requests`"
+            "content": "**原面板**　D requests waiting for shared KV\n\n**采集端**　D 端　`/metrics`\n\n### 统计口径\n\nD scheduler 在共享 KV 不足、实际推迟请求时将它计入等待人数，离开等待后移除。曲线汇总各 scheduler 在采样时刻的当前值。短于抓取间隔的等待可能看不到。\n\n### 指标与 Prometheus 序列\n\n`ucm:pd_visibility_waiting_requests`\n\n并行交接单独使用 `ucm:pd_parallel_waiting_requests`。包含零命中等待和已预留显存、等待前缀加载或增量可见的请求。"
           },
           "links": [
             {
@@ -6648,6 +6824,50 @@
             {
               "title": "查看原图 · Mooncake TE · 失败与超时速率",
               "url": "d/${__dashboard.uid}/pd?viewPanel=22&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${p_instance:queryparam}&${d_instance:queryparam}&${proxy_instance:queryparam}&${te_instance:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "id": 170,
+          "title": "指标说明 · UCM 并行交接 · D 加载量 (MiB/s)",
+          "gridPos": {
+            "x": 0,
+            "y": 306,
+            "w": 12,
+            "h": 9
+          },
+          "options": {
+            "mode": "markdown",
+            "content": "**原面板**　UCM 并行交接 · D 加载量 (MiB/s)\n\n**采集端**　D 引擎与 UCM Proxy 的 HTTP `/metrics`\n\n### 统计口径\n\n按 worker 汇总成功完成的 KV 载荷，包含副本。部分命中分为前缀和增量两段。冷请求等待后的一次加载与直接全命中均计入一次加载。\n\n### 指标与 Prometheus 序列\n\n`ucm:pd_delta_load_bytes_total`、`ucm:pd_full_load_bytes_total`、`ucm:pd_prefix_load_bytes_total`"
+          },
+          "links": [
+            {
+              "title": "查看原图 · UCM 并行交接 · D 加载量 (MiB/s)",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=70&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${p_instance:queryparam}&${d_instance:queryparam}&${proxy_instance:queryparam}&${te_instance:queryparam}",
+              "targetBlank": false
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "id": 171,
+          "title": "指标说明 · UCM 并行交接 · 加载与剩余等待 (P95)",
+          "gridPos": {
+            "x": 12,
+            "y": 306,
+            "w": 12,
+            "h": 9
+          },
+          "options": {
+            "mode": "markdown",
+            "content": "**原面板**　UCM 并行交接 · 加载与剩余等待 (P95)\n\n**采集端**　D 引擎与 UCM Proxy 的 HTTP `/metrics`\n\n### 统计口径\n\n加载按每个 D worker 的成功阶段统计。等待完整 KV 从首次命中不足计到目标可用，包含提前加载，前缀就绪后等增量仅统计剩余等待。Proxy 从 P 响应计到放行首个有效流式输出，各区间存在重叠，不能相加。\n\n### 指标与 Prometheus 序列\n\n`pd_proxy_p_response_to_first_token_seconds_bucket`、`pd_proxy_p_response_to_first_token_seconds_count`、`ucm:pd_delta_load_seconds_bucket`、`ucm:pd_delta_load_seconds_count`、`ucm:pd_delta_wait_seconds_bucket`、`ucm:pd_delta_wait_seconds_count`、`ucm:pd_full_load_seconds_bucket`、`ucm:pd_full_load_seconds_count`、`ucm:pd_parallel_visibility_seconds_bucket`、`ucm:pd_parallel_visibility_seconds_count`、`ucm:pd_prefix_load_seconds_bucket`、`ucm:pd_prefix_load_seconds_count`"
+          },
+          "links": [
+            {
+              "title": "查看原图 · UCM 并行交接 · 加载与剩余等待 (P95)",
+              "url": "d/${__dashboard.uid}/pd?viewPanel=71&from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${p_instance:queryparam}&${d_instance:queryparam}&${proxy_instance:queryparam}&${te_instance:queryparam}",
               "targetBlank": false
             }
           ]

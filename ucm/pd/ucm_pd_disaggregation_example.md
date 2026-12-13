@@ -1,11 +1,45 @@
 # P/D 分离部署与压测指南
 
-Prefill（P）计算提示词的 KV 缓存，Decode（D）用它继续生成 token。两种部署都由 proxy 先调用 P、再调用 D，区别在于 **D 从哪里取得 KV**。
+Prefill（P）计算提示词的 KV 缓存，Decode（D）用它继续生成 token。默认由 proxy 先调用 P、再调用 D。DeepSeek V4.1 使用 UCM 共享存储时，可以选择并行加载已有前缀。
 
 | 交接方式 | KV 怎么到 D | proxy 做什么 |
 | --- | --- | --- |
 | UCM 共享存储 | P 将提示词的 KV 块写入共享缓存。D 按提示词前缀查找并加载可见的块，缺失的部分可能需要重算。 | 将原始请求发给 D，并设置 `do_remote_prefill=true`。 |
 | Mooncake 直传（pull） | P 暂时保留待传的 KV 块。D 根据 P 返回的远端引擎和块信息，通过 Mooncake 从 P 拉取所需的 KV。 | 把 P 返回的 `kv_transfer_params` 转交给 D。 |
+
+## DeepSeek V4.1 并行加载前缀
+
+先升级 P、D 和 proxy，确认两端使用同一模型、提示词模板、KV 布局和共享存储。使用 vLLM V1 的 FAWA connector，要求引擎支持绑定 KV cache manager、worker 元数据和请求级 `failed_recving`。两端使用 PP1、`kv_load_failure_policy=fail`、`--no-swa-bounded-replay` 和 `wa_dump_block_wise: true`，D 使用 PCP1。P 可以使用 PCP4。D 的 UCM YAML 还需配置以下参数。
+
+```yaml
+use_request_async_load: true
+pd_wait_timeout_s: 30
+```
+
+在下文的 UCM proxy 启动命令中加上 `--ucm-pd-parallel-load`。该开关需要 `--ucm-pd` 或 `--ucm-config`。引擎在收到首个并行请求时检查支持条件。批量输入和多输出仍按串行流程处理。回退时移除并行开关即可。
+
+对于单输入、单输出，proxy 同时发送同一份提示词，两端的 `kv_transfer_params` 都带 `ucm_pd_parallel_load=true`。P 保持 `do_remote_decode=true`，D 保持 `do_remote_prefill=true`。两端各自查缓存。D 的 KV 就绪后可以计算，proxy 收到 P 的成功响应后才会放行 D 的输出。两端没有额外的通知通道。
+
+* D 首次没有外部命中时，先等目标前缀完整可见，期间不为该请求预分配显存。全命中时只加载一次。
+* 部分命中时，D 按最终恢复位置预留显存，先把命中部分的全注意力 KV（FA）读入这份块表。收到所有 rank 的完成报告后，检查最终的滑窗快照（WA）和缺失 FA。第二次只加载缺口和最终 WA。只有最后一次加载成功才允许 vLLM 使用这些块。
+* V4.1 的恢复位置为 `floor((提示词长度 - 1) / 哈希块大小) × 哈希块大小`。以每块 128 token 为例，131072 token 复用至多 1023 块，131073 token 复用至多 1024 块。实际块大小以 FAWA 日志为准。
+
+显存会比串行模式更早被占用。首次命中不足开始计时，等待预算包含两端加载和 P 计算所占的重叠时段，P 的 HTTP 成功也不保证新增块已可见。按长请求的实际耗时设置超时。等待超时或加载失败会终止请求，proxy 不自动重试，D 不回退大段重算。P 的 HBM 命中部分若已从共享存储淘汰，D 也可能超时。使用 POSIX AIO 时检查进程的文件描述符上限和日志中的 `EMFILE`，并发打开大量分块文件可能导致写入失败。
+
+### 验证是否发生重叠
+
+先用并发 1 对比串行和并行。用独立请求预先写入约 90% 的共享前缀，确认已对 D 可见，排除两端本地 HBM 命中。检查 `ucm_pd_reserve` 的 local、hit、target 和 `ucm_pd_load` 记录中的 rank、阶段、起止时间与字节数。P 为 producer，D 部分命中依次为 prefix、delta，单次加载为 full。每个阶段的字节数按 worker 实际完成的 Store 记录大小计，包含副本和对齐填充。
+
+校准两台机器的时钟后，运行下面的命令计算 P 和 D 首次加载的时间交集。worker 数按单个 DP 副本填写，每份日志只传一次。
+
+```bash
+python ucm/pd/ucm_pd_disaggregation_example.py parallel-overlap \
+  --ucm-p prefill.log --ucm-d decode.log --p-workers 4 --d-workers 1
+```
+
+每一侧先合并同一请求各 rank 的加载区间，输出重叠毫秒数。时间包含提交、等待及轮询观察完成的开销。日志缺失或同一请求有重复记录时不估算重叠。引擎关闭随机请求 ID 后缀时加 `--exact-ids`。P 没有外部读取时不能计算两端加载重叠。
+
+Grafana 面板 70、71 对比两阶段的读取量、加载耗时、剩余等待和 P 返回到首个有效流式输出的耗时，面板 32 展示并行请求的等待数。并行请求不记录串行的 P 回包到 D 发出、D 发出到首 token 或 `pd_kv_handoff_seconds`。用端到端 TTFT、TPOT、吞吐、显存水位和共享存储带宽评估收益，避免把重叠区间直接相加。
 
 ## 用 Prometheus 和 Grafana 查看 P/D
 
@@ -30,9 +64,9 @@ Prefill（P）计算提示词的 KV 缓存，Decode（D）用它继续生成 tok
 
 同一个 job 中可通过 proxy 的 `backend` 同时查看两组请求曲线。vLLM 引擎指标没有这个标签，跨实例合并的图会汇总所有选中的引擎。比较引擎性能时，请分别选择各组的 P、D 实例。若还要直接在 Prometheus 中按部署模式和角色查询，可以使用[带标签的多后端采集示例](../../examples/metrics/prometheus_pd_comparison.yaml)。大盘本身不要求 `pd_backend` 或 `pd_role`。
 
-两组使用本仓库的同一版 proxy 和相同的流式请求。先看 proxy 的 TTFT，再看从发出 D 请求到收到首个有效 token 的时间。这两个指标只使用 proxy 的单调时钟，原版 vLLM 和 vLLM Ascend 即可使用。后一个区间包含 D 排队、KV 加载、首次执行以及响应返回。
+两组使用本仓库的同一版 proxy 和相同的流式请求。对比串行 UCM 和 Mooncake 时，先看 proxy 的 TTFT，再看从发出 D 请求到收到首个有效 token 的时间。这两个指标只使用 proxy 的单调时钟，原版 vLLM 和 vLLM Ascend 即可使用。后一个区间包含 D 排队、KV 加载、首次执行以及响应返回。
 
-**UCM 的 KV 交接耗时**由 UCM connector 采集。UCM 模式下，proxy 在单输入、单输出请求的 P 参数里自动设置 `ucm_pd_relay=true`。P 在正常结束 prefill 的 connector 回调入口取一次 Unix 纳秒时间，并通过标准 `kv_transfer_params` 返回。proxy 将这次 P 响应的时间戳转交 D。D 收齐 worker 回报后，取实际加载 KV 的最后一个 worker 声明就绪的时刻，每次成功交接只计一个样本。分层加载取最后一个所需层。跨机测量前后应检查 P 和所有 D worker 的时钟偏差。
+**串行 UCM 的 KV 交接耗时**由 UCM connector 采集。串行模式下，proxy 在单输入、单输出请求的 P 参数里自动设置 `ucm_pd_relay=true`。P 在正常结束 prefill 的 connector 回调入口取一次 Unix 纳秒时间，并通过标准 `kv_transfer_params` 返回。proxy 将这次 P 响应的时间戳转交 D。D 收齐 worker 回报后，取实际加载 KV 的最后一个 worker 声明就绪的时刻，每次成功交接只计一个样本。分层加载取最后一个所需层。跨机测量前后应检查 P 和所有 D worker 的时钟偏差。
 
 如使用自有 proxy，在发给 UCM P 的 `kv_transfer_params` 中同时设置 `do_remote_decode=true` 和 `ucm_pd_relay=true`。发给 D 时设置 `do_remote_prefill=true`，并从本次 P 响应复制 `pd_prefill_done_unix_ns`。重算时使用新 P 响应，批量输入或多输出时省略时间戳。
 

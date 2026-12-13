@@ -554,6 +554,7 @@ class UCMV41CompatibilityTest(unittest.TestCase):
     def test_v41_external_load_waits_for_compute_before_submitting_copies(self):
         methods = _load_hma_methods(["start_load_kv"])
         methods["UCMFAWAConnectorMetadata"] = types.SimpleNamespace
+        methods["_report_pd_load_result"] = lambda *_args, **_kwargs: None
         for is_v41, has_hit, has_window in (
             (True, True, True),
             (True, False, True),
@@ -569,7 +570,9 @@ class UCMV41CompatibilityTest(unittest.TestCase):
                     load_hash_end=1,
                     load_vllm_block_ids=[[1]],
                 )
-                metadata = types.SimpleNamespace(request_meta={"req": request})
+                metadata = types.SimpleNamespace(
+                    request_meta={"req": request}, pd_handoff_req_ids=set()
+                )
 
                 def submit(_request_id, kind, *_args, **_kwargs):
                     events.append((kind, _kwargs.get("event_handle")))
@@ -1622,6 +1625,8 @@ class UCMV41CompatibilityTest(unittest.TestCase):
                     _submit_dump_task=submit,
                     tp_size=tp_size,
                     tp_rank=rank,
+                    dump_owner_size=tp_size,
+                    dump_owner_rank=rank,
                     tp_dump_tasks={},
                     file_size={"FA": 4096, "WA": 0},
                 )
@@ -1646,6 +1651,7 @@ class UCMV41CompatibilityTest(unittest.TestCase):
         request = types.SimpleNamespace(
             ucm_block_ids=[bytes([i]) for i in range(8)],
             total_hit_block_num=4,
+            pd_stage="",
             hbm_hit_block_num=0,
             token_processed=256,
             num_token_ids=512,
@@ -1714,6 +1720,7 @@ class UCMV41CompatibilityTest(unittest.TestCase):
                 request = types.SimpleNamespace(
                     ucm_block_ids=[bytes([i]) for i in range(4)],
                     total_hit_block_num=2,
+                    pd_stage="",
                     hbm_hit_block_num=0,
                     token_processed=128,
                     num_token_ids=256,

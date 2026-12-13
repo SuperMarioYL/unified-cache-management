@@ -49,7 +49,7 @@ def test_every_metric_links_to_its_own_explanation_and_back(
     by_id = {panel["id"]: panel for panel in panels}
     assert len(by_id) == len(panels)
     notes = {p["id"]: p for p in by_id[90]["panels"]}
-    assert len(notes) == 59
+    assert len(notes) == 61
     metrics = [panel for panel in panels if panel.get("targets")]
     assert {p["id"] + 100 for p in metrics} == notes.keys()
 
@@ -118,7 +118,7 @@ def test_profiler_panels_are_grouped_and_scaled(top_level_panels):
     row_ids = list(rows)
     assert row_ids[row_ids.index(31) : row_ids.index(7) + 1] == [31, 37, 7]
     assert rows[37]["collapsed"] is True
-    for row_id, ids in ((1, [38, 39]), (31, [40, 41]), (37, [42, 43, 44, 45])):
+    for row_id, ids in ((1, [38, 39]), (31, [40, 41, 70, 71]), (37, [42, 43, 44, 45])):
         added = rows[row_id]["panels"][-len(ids) :]
         assert [p["id"] for p in added] == ids
         for left, right in zip(added[::2], added[1::2]):

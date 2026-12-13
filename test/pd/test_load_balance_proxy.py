@@ -24,12 +24,15 @@ def send_through_proxy(
     request_id="ucm-test",
     payload=None,
     ucm_pd=False,
+    parallel=False,
 ):
     # The proxy also runs standalone on a host without the UCM engine libraries.
     monkeypatch.syspath_prepend(str(PD))
     import ucm_pd_disaggregation_example as proxy
 
     argv = ["proxy", "--ucm-pd"] if ucm_pd else ["proxy"]
+    if parallel:
+        argv.append("--ucm-pd-parallel-load")
     monkeypatch.setattr(sys, "argv", argv)
     monkeypatch.setattr(proxy, "global_args", proxy.parse_args())
     scheduler = proxy.SharedProxyScheduler(
@@ -649,3 +652,242 @@ def test_http_workers_expose_one_registry_and_release_cancelled_requests(
             except subprocess.TimeoutExpired:
                 os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait()
+
+
+def test_parallel_ucm_starts_both_and_gates_stream(monkeypatch):
+    bodies = {}
+    d_ready = asyncio.Event()
+    p_ready = asyncio.Event()
+
+    class Stream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            d_ready.set()
+            yield sse({"text": "hello"})
+            assert p_ready.is_set()
+            yield b'data: {"choices":[],"usage":{}}\n\ndata: [DONE]\n\n'
+
+    async def backend(request):
+        bodies[request.url.host] = json.loads(request.content)
+        if request.url.host == "prefill":
+            await asyncio.wait_for(d_ready.wait(), 1)
+            p_ready.set()
+            return httpx.Response(
+                200, json={"usage": {"prompt_tokens_details": {"cached_tokens": 256}}}
+            )
+        return httpx.Response(200, stream=Stream())
+
+    response, scheduler = send_through_proxy(
+        monkeypatch,
+        backend,
+        ucm_pd=True,
+        parallel=True,
+        payload={
+            "prompt": "p",
+            "stream": True,
+            "max_tokens": 6,
+            "kv_transfer_params": {"pd_prefill_done_unix_ns": 123},
+        },
+    )
+    assert response.status_code == 200 and "hello" in response.text
+    assert '"cached_tokens": 256' in response.text
+    for role, body in bodies.items():
+        assert body["request_id"] == "ucm-test"
+        params = body["kv_transfer_params"]
+        assert params["ucm_pd_parallel_load"]
+        assert params["do_remote_prefill"] == (role == "decode")
+        assert "pd_prefill_done_unix_ns" not in params
+    metrics = scheduler.render_metrics()
+    assert b"pd_proxy_p_response_to_first_token_seconds_count{" in metrics
+    assert b"pd_proxy_p_response_to_d_send_seconds_count{" not in metrics
+    assert b"pd_proxy_d_send_to_first_token_seconds_count{" not in metrics
+    assert scheduler.request_num == 0
+
+
+@pytest.mark.parametrize("failure", ["prefill", "decode", "sse"])
+def test_parallel_failure_cancels_sibling_without_retry(monkeypatch, failure):
+    entered = asyncio.Event()
+    cancelled = []
+    calls = []
+
+    async def backend(request):
+        host = request.url.host
+        calls.append(host)
+        if host == failure or (host == "decode" and failure == "sse"):
+            await asyncio.wait_for(entered.wait(), 1)
+            if failure == "sse":
+                return httpx.Response(
+                    200, content=b'data: {"error":{"message":"lost"}}\n\n'
+                )
+            return httpx.Response(503, json={"error": "lost"})
+        entered.set()
+        try:
+            await asyncio.wait_for(asyncio.Event().wait(), 2)
+        except asyncio.CancelledError:
+            cancelled.append(host)
+            raise
+
+    response, scheduler = send_through_proxy(
+        monkeypatch,
+        backend,
+        ucm_pd=True,
+        parallel=True,
+        payload={"prompt": "p", "stream": True},
+    )
+    assert response.status_code == (502 if failure == "sse" else 503)
+    assert sorted(calls) == ["decode", "prefill"]
+    assert cancelled == ["decode" if failure == "prefill" else "prefill"]
+    assert scheduler.request_num == 0
+    assert not any(x.active_tokens for x in scheduler.decoders.values())
+    assert not any(x.active_kv_cache for x in scheduler.prefillers.values())
+
+
+def test_parallel_p_failure_discards_buffered_d(monkeypatch):
+    ready = asyncio.Event()
+    closed = []
+
+    class Stream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            ready.set()
+            yield sse({"text": "private"})
+
+        async def aclose(self):
+            closed.append(True)
+
+    async def backend(request):
+        if request.url.host == "prefill":
+            await asyncio.wait_for(ready.wait(), 1)
+            return httpx.Response(500, json={"error": "P failed"})
+        return httpx.Response(200, stream=Stream())
+
+    response, _ = send_through_proxy(
+        monkeypatch,
+        backend,
+        ucm_pd=True,
+        parallel=True,
+        payload={"prompt": "p", "stream": True},
+    )
+    assert response.status_code == 500 and "private" not in response.text
+    assert closed == [True]
+
+
+@pytest.mark.parametrize("n", [1, 2])
+def test_parallel_nonstream_and_multi_output_fallback(monkeypatch, n):
+    calls = []
+
+    def backend(request):
+        body = json.loads(request.content)
+        assert bool(body["kv_transfer_params"].get("ucm_pd_parallel_load")) == (n == 1)
+        calls.append(request.url.host)
+        return httpx.Response(200, json={"choices": [{"text": "ok"}]})
+
+    response, _ = send_through_proxy(
+        monkeypatch,
+        backend,
+        ucm_pd=True,
+        parallel=True,
+        payload={
+            "prompt": "p",
+            "n": n,
+            "kv_transfer_params": {"ucm_pd_parallel_load": True},
+        },
+    )
+    assert response.json()["choices"][0]["text"] == "ok"
+    if n == 2:
+        assert calls == ["prefill", "decode"]
+
+
+def test_parallel_overlap_counts_time_once_and_rejects_missing_workers(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.syspath_prepend(str(PD))
+    import ucm_pd_disaggregation_example as proxy
+
+    def sample(stage, rank, start, end):
+        return f"ucm_pd_load request_id=r-1234abcd stage={stage} rank={rank} start_ns={start*10**6} end_ns={end*10**6} bytes=50\n"
+
+    p, d = tmp_path / "p", tmp_path / "d"
+    p.write_text(sample("producer", 0, 1, 6) + sample("producer", 1, 5, 10))
+    d.write_text(sample("prefix", 0, 2, 8) + sample("delta", 0, 11, 13))
+    args = [
+        "--ucm-p",
+        str(p),
+        "--ucm-d",
+        str(d),
+        "--p-workers",
+        "2",
+        "--d-workers",
+        "1",
+    ]
+    proxy.parallel_overlap(args)
+    assert "r,prefix,6.000,observed" in capsys.readouterr().out
+    args[-1] = "2"
+    proxy.parallel_overlap(args)
+    assert "r,,,incomplete_or_ambiguous" in capsys.readouterr().out
+
+
+def test_parallel_proxy_requires_ucm_and_async_d(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(PD))
+    import ucm_pd_disaggregation_example as proxy
+
+    config = tmp_path / "decode.yaml"
+    config.write_text("use_request_async_load: false\n")
+    for options in ([], ["--ucm-config", str(config)]):
+        monkeypatch.setattr(sys, "argv", ["proxy", "--ucm-pd-parallel-load", *options])
+        with pytest.raises(SystemExit) as error:
+            proxy.parse_args()
+        assert error.value.code == 2
+    config.write_text("use_request_async_load: true\n")
+    assert proxy.parse_args().ucm_pd
+
+
+def test_disconnect_closes_both_parallel_requests(monkeypatch):
+    monkeypatch.syspath_prepend(str(PD))
+    import ucm_pd_disaggregation_example as proxy
+
+    entered, cancelled = set(), set()
+
+    async def backend(request):
+        host = request.url.host
+        entered.add(host)
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.add(host)
+            raise
+
+    async def run():
+        runtime = proxy.WorkerRuntime(
+            proxy.SharedProxyScheduler(
+                [("prefill", 8000)], [("decode", 8000)], backend="ucm"
+            )
+        )
+        monkeypatch.setattr(proxy, "runtime", runtime)
+        monkeypatch.setattr(
+            sys, "argv", ["proxy", "--ucm-pd", "--ucm-pd-parallel-load"]
+        )
+        monkeypatch.setattr(proxy, "global_args", proxy.parse_args())
+        transport = httpx.MockTransport(backend)
+        async with (
+            httpx.AsyncClient(transport=transport, base_url="http://prefill") as p,
+            httpx.AsyncClient(transport=transport, base_url="http://decode") as d,
+        ):
+
+            async def get_client(role, key):
+                return p if role == proxy.ServerRole.PREFILL else d
+
+            monkeypatch.setattr(runtime, "get_client", get_client)
+
+            async def receive():
+                while len(entered) < 2:
+                    await asyncio.sleep(0)
+                return {"type": "http.disconnect"}
+
+            request = proxy.Request({"type": "http", "headers": []}, receive=receive)
+            request._body = b'{"prompt":"abc"}'
+            await asyncio.wait_for(proxy.handle_completions(request=request), 2)
+        assert cancelled == {"prefill", "decode"}
+        assert runtime.scheduler.request_num == 0
+        assert runtime.scheduler.prefillers["prefill:8000"].active_kv_cache == 0
+        assert runtime.scheduler.decoders["decode:8000"].active_tokens == 0
+
+    asyncio.run(run())
