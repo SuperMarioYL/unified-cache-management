@@ -789,6 +789,7 @@ class FAWALoadTask:
     task: Task
     key_count: int
     wait_future: Optional[Future] = None
+    done_ns: int = 0
 
 
 @dataclass
@@ -804,6 +805,7 @@ class FAWAPendingLoad:
     pd_stage: str = ""
     started_ns: int = 0
     started_mono: float = 0.0
+    store_done_ns: int = 0
 
 
 @dataclass
@@ -2332,6 +2334,13 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         preempted_req_ids = set(scheduler_output.preempted_req_ids or ())
         return UCMFAWAConnectorMetadata(requests_dispatch_meta, preempted_req_ids)
 
+    def _wait_load_and_stamp(self, load_task: FAWALoadTask):
+        """Wait one store task on the executor thread and stamp its completion."""
+        try:
+            return load_task.store.wait(load_task.task)
+        finally:
+            load_task.done_ns = time.time_ns()
+
     def _submit_load_task(
         self,
         request_id: str,
@@ -2395,6 +2404,8 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             )
             self._handle_load_err(load_task.request_id)
             return False
+        finally:
+            load_task.done_ns = time.time_ns()
         return True
 
     def get_block_ids_with_load_errors(self) -> set[int]:
@@ -2654,7 +2665,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                             thread_name_prefix="ucm-fawa-load",
                         )
                     load_task.wait_future = self._load_wait_executor.submit(
-                        load_task.store.wait, load_task.task
+                        self._wait_load_and_stamp, load_task
                     )
 
         for load in sync_loads:
@@ -2673,21 +2684,27 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
 
     def _record_pd_stage(self, load: FAWAPendingLoad) -> None:
         end_ns = time.time_ns()
+        store_done_ns = load.store_done_ns or end_ns
         logger.info(
-            "ucm_pd_load request_id=%s stage=%s rank=%d start_ns=%d end_ns=%d bytes=%d",
+            "ucm_pd_load request_id=%s stage=%s rank=%d start_ns=%d store_done_ns=%d end_ns=%d bytes=%d",
             load.request_id,
             load.pd_stage,
             get_world_group().rank,
             load.started_ns,
+            store_done_ns,
             end_ns,
             load.successful_bytes,
         )
         if load.pd_stage != "producer":
             stage = load.pd_stage
+            store_seconds = max(store_done_ns - load.started_ns, 0) / 1e9
+            reap_seconds = max(end_ns - store_done_ns, 0) / 1e9
             ucmmetrics.update_stats(
                 {
                     f"pd_{stage}_load_bytes_total": load.successful_bytes,
                     f"pd_{stage}_load_seconds": time.monotonic() - load.started_mono,
+                    f"pd_{stage}_load_store_seconds": store_seconds,
+                    f"pd_{stage}_load_reap_seconds": reap_seconds,
                 }
             )
 
@@ -2704,11 +2721,13 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     continue
                 try:
                     self._rank_consistency.wait_load(load_task.task, wait=future.result)
+                    pending.store_done_ns = max(pending.store_done_ns, load_task.done_ns)
                     pending.successful_bytes += (
                         load_task.key_count * self.file_size[load_task.label]
                     )
                 except Exception as e:
                     pending.failed = True
+                    pending.store_done_ns = max(pending.store_done_ns, load_task.done_ns)
                     self._record_fawa_load_error(
                         pending, "connector_load_wait_errors_total"
                     )
@@ -2720,6 +2739,8 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     )
             pending.tasks = remaining
             if not remaining:
+                if not pending.store_done_ns:
+                    pending.store_done_ns = time.time_ns()
                 self._pending_fawa_loads.pop(request_id, None)
                 # Drained: the lazy WaitEvents have run; release the event.
                 if pending.event_handle:
